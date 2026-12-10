@@ -489,7 +489,7 @@ body.travel3d-fullscreen-body main{z-index:9996!important}
 <button id="villageBtnLandmark" onclick="walkPartyToVillagePOI('gallows')" class="px-2 py-1 bg-red-950 text-red-200 border border-red-700 hover:bg-red-800 font-bold flex items-center space-x-1"><span>🪢</span><span>PATIBOLO</span></button>
 <button onclick="showCurrentCityLoreDock()" class="px-2 py-1 bg-black text-mbYellow border border-mbYellow/70 hover:bg-mbYellow hover:text-black font-bold flex items-center space-x-1" title="Storia e dicerie di questa città"><span>📜</span><span>DICERIE</span></button>
 </div>
-<div class="flex flex-wrap items-center gap-1.5"><button id="villageInteriorRoomSwitchBtn" onclick="switchInteriorRoom()" class="hidden px-2.5 py-1.5 bg-purple-700 text-white font-bold hover:bg-white hover:text-black flex items-center space-x-1 border border-purple-400"><span>🪜 CAMBIA STANZA</span></button><button id="villageInteriorPrisonBtn" onclick="switchInteriorRoom(activeInteriorRoom === 'prison' ? 'sub' : 'prison')" class="hidden px-2.5 py-1.5 bg-red-950 text-red-200 font-bold hover:bg-white hover:text-black flex items-center space-x-1 border border-red-600"><span>⛓️ PRIGIONI</span></button><button id="villageExitInteriorBtn" onclick="exitVillageInterior()" class="hidden px-2.5 py-1.5 bg-mbYellow text-black font-bold hover:bg-white flex items-center space-x-1 border border-yellow-200"><i class="fa-solid fa-door-open"></i><span>⬅️ ESCI IN PIAZZA</span></button><button onclick="set3DSubMode('road')" class="px-2.5 py-1.5 bg-mbPink text-black font-bold hover:bg-white flex items-center space-x-1"><i class="fa-solid fa-person-walking-arrow-right"></i><span>ESCI SUL SENTIERO</span></button></div>
+<div class="flex flex-wrap items-center gap-1.5"><button onclick="triggerVillageDuelSlash()" class="px-2 py-1.5 bg-red-950 text-red-300 border border-red-600 hover:bg-red-700 hover:text-white font-bold flex items-center space-x-1" title="Fendente (tasto SPAZIO)"><span>⚔️</span><span class="hidden sm:inline">COLPO [SPAZIO]</span></button><button onclick="triggerVillageDuelParry()" class="px-2 py-1.5 bg-blue-950 text-blue-300 border border-blue-600 hover:bg-blue-700 hover:text-white font-bold flex items-center space-x-1" title="Parata (tasto SHIFT)"><span>🛡️</span><span class="hidden sm:inline">PARATA [SHIFT]</span></button><button id="villageInteriorRoomSwitchBtn" onclick="switchInteriorRoom()" class="hidden px-2.5 py-1.5 bg-purple-700 text-white font-bold hover:bg-white hover:text-black flex items-center space-x-1 border border-purple-400"><span>🪜 CAMBIA STANZA</span></button><button id="villageInteriorPrisonBtn" onclick="switchInteriorRoom(activeInteriorRoom === 'prison' ? 'sub' : 'prison')" class="hidden px-2.5 py-1.5 bg-red-950 text-red-200 font-bold hover:bg-white hover:text-black flex items-center space-x-1 border border-red-600"><span>⛓️ PRIGIONI</span></button><button id="villageExitInteriorBtn" onclick="exitVillageInterior()" class="hidden px-2.5 py-1.5 bg-mbYellow text-black font-bold hover:bg-white flex items-center space-x-1 border border-yellow-200"><i class="fa-solid fa-door-open"></i><span>⬅️ ESCI IN PIAZZA</span></button><button onclick="set3DSubMode('road')" class="px-2.5 py-1.5 bg-mbPink text-black font-bold hover:bg-white flex items-center space-x-1"><i class="fa-solid fa-person-walking-arrow-right"></i><span>ESCI SUL SENTIERO</span></button></div>
 </div>
 </div>
 <!-- DASHBOARD DI VIAGGIO: FASI A SINISTRA, RISORSE DA CENTRO A DESTRA -->
@@ -2078,7 +2078,7 @@ function createVillagePeerMesh(p, idx, isInterior){
   const sprite=make3DTextSprite(label, col, 'rgba(10,10,14,0.82)', 0.34);
   sprite.position.set(0, 2.08, 0);
   root.add(built.body, ring, sprite);
-  return{root, body:built.body, legL:built.legL, legR:built.legR, cape:built.cape, ring, sprite, color:col, label, targetX:0, targetZ:0, sleeping:false};
+  return{root, body:built.body, weapon:built.weaponGroup, legL:built.legL, legR:built.legR, cape:built.cape, ring, sprite, color:col, label, targetX:0, targetZ:0, sleeping:false, swingTimer:0, parryTimer:0, hitTimer:0};
 }
 function syncVillagePeers(){
   if(!travel3DVillageGroup||typeof mpPlayers!=='object')return;
@@ -2172,6 +2172,117 @@ function syncInteriorPeers(){
       delete interiorPeerChars[pid];
     }
   });
+}
+
+let villageHeroDuelState = { swingTimer: 0, parryTimer: 0, hitTimer: 0 };
+let __lastVillageSlashAt = 0, __lastVillageParryAt = 0;
+
+function animateDuelPose(ref, root, dState, dtFactor){
+  if(!ref || !ref.weapon || !dState) return;
+  const dt = 0.033 * (dtFactor || 1);
+  if(dState.swingTimer > 0){
+    dState.swingTimer = Math.max(0, dState.swingTimer - dt);
+    const p = 1 - (dState.swingTimer / 0.34);
+    const rx = p < 0.28 ? (p / 0.28) * 0.55 : (0.55 - ((p - 0.28) / 0.72) * 2.05);
+    ref.weapon.rotation.x = rx;
+    ref.weapon.rotation.z = -0.22 * Math.sin(p * Math.PI);
+    if(root && dState.swingTimer <= 0.01) ref.weapon.rotation.z = 0;
+  } else if(dState.parryTimer > 0){
+    dState.parryTimer = Math.max(0, dState.parryTimer - dt);
+    ref.weapon.rotation.x = THREE.MathUtils.lerp(ref.weapon.rotation.x, -0.65, 0.35);
+    ref.weapon.rotation.z = THREE.MathUtils.lerp(ref.weapon.rotation.z, 0.88, 0.35);
+  } else {
+    ref.weapon.rotation.x = THREE.MathUtils.lerp(ref.weapon.rotation.x, 0, 0.22);
+    ref.weapon.rotation.z = THREE.MathUtils.lerp(ref.weapon.rotation.z, 0, 0.22);
+  }
+  if(dState.hitTimer > 0){
+    dState.hitTimer = Math.max(0, dState.hitTimer - dt);
+    const hp = Math.sin((dState.hitTimer / 0.32) * Math.PI);
+    if(ref.body) ref.body.rotation.x = 0.32 * hp;
+  } else if(ref.body && !interiorHeroSleeping){
+    ref.body.rotation.x = THREE.MathUtils.lerp(ref.body.rotation.x, 0, 0.2);
+  }
+}
+
+function triggerVillageDuelSlash(){
+  if(typeof currentActiveTab!=='undefined'&&currentActiveTab!=='travel3d')return;
+  if(travel3DViewSubmode!=='village')return;
+  const now=Date.now();
+  if(now-__lastVillageSlashAt<420)return;
+  __lastVillageSlashAt=now;
+  if(activeVillageInterior && interiorHeroSleeping) tavernWakeUp(true);
+
+  const myRoot = activeVillageInterior ? interiorHeroGroup : villagePartyGroup;
+  const peersMap = activeVillageInterior ? interiorPeerChars : villagePeerChars;
+  villageHeroDuelState.swingTimer = 0.34;
+  villageHeroDuelState.parryTimer = 0;
+
+  let nearestPid = null, nearestDist = 2.75, nearestCh = null;
+  if(myRoot && peersMap){
+    Object.keys(peersMap).forEach(pid=>{
+      const ch = peersMap[pid];
+      if(!ch||!ch.root||!ch.root.visible)return;
+      const d = Math.hypot(ch.root.position.x - myRoot.position.x, ch.root.position.z - myRoot.position.z);
+      if(d < nearestDist){ nearestDist = d; nearestPid = pid; nearestCh = ch; }
+    });
+  }
+
+  let blocked = false;
+  if(nearestCh && myRoot){
+    myRoot.rotation.y = Math.atan2(nearestCh.root.position.x - myRoot.position.x, nearestCh.root.position.z - myRoot.position.z);
+    const pObj = mpPlayers[nearestPid];
+    const peerParryUntil = (pObj && pObj.villageState && pObj.villageState.parryUntil) || 0;
+    blocked = (nearestCh.parryTimer > 0 || peerParryUntil > now);
+    if(blocked){
+      playSynthSound('parry');
+      triggerBlockSparkFX();
+      spawnScenicFloatingBadge('🛡️ PARATO DA ' + (nearestCh.label||'COMPAGNO') + '!', '#FFE600');
+    } else {
+      nearestCh.hitTimer = 0.32;
+      playSynthSound('attack');
+      triggerSlashCutFX('player');
+      spawnScenicFloatingBadge('⚔️ COLPITO: ' + (nearestCh.label||'COMPAGNO') + '!', '#FF0055');
+    }
+  } else {
+    playSynthSound('attack');
+  }
+
+  if(typeof mpIsConnected==='function'&&mpIsConnected()&&mpMyId){
+    mpBroadcastToRoom({
+      type:'villageDuel',
+      id:mpMyId,
+      action:'slash',
+      targetId:nearestPid,
+      blocked:blocked,
+      interior:activeVillageInterior||null,
+      room:activeInteriorRoom||'main',
+      ts:now
+    });
+  }
+}
+
+function triggerVillageDuelParry(){
+  if(typeof currentActiveTab!=='undefined'&&currentActiveTab!=='travel3d')return;
+  if(travel3DViewSubmode!=='village')return;
+  const now=Date.now();
+  if(now-__lastVillageParryAt<520)return;
+  __lastVillageParryAt=now;
+  if(activeVillageInterior && interiorHeroSleeping) tavernWakeUp(true);
+
+  villageHeroDuelState.parryTimer = 0.75;
+  villageHeroDuelState.swingTimer = 0;
+  playSynthSound('parry');
+  if(typeof mpIsConnected==='function'&&mpIsConnected()&&mpMyId){
+    if(mpPlayers[mpMyId]&&mpPlayers[mpMyId].villageState) mpPlayers[mpMyId].villageState.parryUntil = now + 750;
+    mpBroadcastToRoom({
+      type:'villageDuel',
+      id:mpMyId,
+      action:'parry',
+      interior:activeVillageInterior||null,
+      room:activeInteriorRoom||'main',
+      ts:now
+    });
+  }
 }
 let interiorFlames = [], interiorInteractables = [], interiorFloorMesh = null, interiorTargetMarker = null, hoveredInteriorObj = null;
 let villageSmokeParticles = null, villageSmokeGeo = null, villageBanners = [], villageNooseMesh = null, villageWellWater = null;
@@ -10253,6 +10364,7 @@ function animateInteriorLoop(dtFactor){
     if(interiorHeroRef.legL) interiorHeroRef.legL.rotation.x = THREE.MathUtils.lerp(interiorHeroRef.legL.rotation.x, 0, 0.18);
     if(interiorHeroRef.legR) interiorHeroRef.legR.rotation.x = THREE.MathUtils.lerp(interiorHeroRef.legR.rotation.x, 0, 0.18);
   }
+  animateDuelPose(interiorHeroRef, interiorHeroGroup, villageHeroDuelState, dtFactor);
 
   if(interiorPeerChars){
     Object.values(interiorPeerChars).forEach((ch, idx)=>{
@@ -10286,6 +10398,7 @@ function animateInteriorLoop(dtFactor){
         if(ch.legL)ch.legL.rotation.x=THREE.MathUtils.lerp(ch.legL.rotation.x,0,0.18);
         if(ch.legR)ch.legR.rotation.x=THREE.MathUtils.lerp(ch.legR.rotation.x,0,0.18);
       }
+      animateDuelPose(ch, ch.root, ch, dtFactor);
     });
   }
 }
@@ -10726,6 +10839,9 @@ function animateVillageLoop(dtFactor){
     if(villageHeroRef.legL) villageHeroRef.legL.rotation.x = THREE.MathUtils.lerp(villageHeroRef.legL.rotation.x, 0, 0.15);
     if(villageHeroRef.legR) villageHeroRef.legR.rotation.x = THREE.MathUtils.lerp(villageHeroRef.legR.rotation.x, 0, 0.15);
   }
+  if(!activeVillageInterior && villageHeroRef && villagePartyGroup){
+    animateDuelPose(villageHeroRef, villagePartyGroup, villageHeroDuelState, dtFactor);
+  }
 
   if(villagePeerChars){
     Object.values(villagePeerChars).forEach((ch, idx)=>{
@@ -10748,6 +10864,7 @@ function animateVillageLoop(dtFactor){
         if(ch.legL)ch.legL.rotation.x=THREE.MathUtils.lerp(ch.legL.rotation.x,0,0.15);
         if(ch.legR)ch.legR.rotation.x=THREE.MathUtils.lerp(ch.legR.rotation.x,0,0.15);
       }
+      animateDuelPose(ch, ch.root, ch, dtFactor);
     });
   }
 
@@ -11872,6 +11989,17 @@ document.addEventListener('keydown',e=>{
     if(dc&&dc.classList.contains('map-fullscreen-active'))toggleDungeonFullscreen();
     const ac=document.getElementById('activeMapContainer');
     if(ac&&ac.parentElement&&ac.parentElement.classList.contains('map-fullscreen-active'))toggleSharedMapFullscreen();
+  }
+  if(typeof currentActiveTab!=='undefined'&&currentActiveTab==='travel3d'&&travel3DViewSubmode==='village'){
+    const ae=document.activeElement;
+    const tag=ae?ae.tagName:'';
+    if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT'||(ae&&ae.isContentEditable))return;
+    if(e.code==='Space'&&!e.repeat){
+      e.preventDefault();
+      triggerVillageDuelSlash();
+    }else if((e.key==='Shift'||e.code==='ShiftLeft'||e.code==='ShiftRight')&&!e.repeat){
+      triggerVillageDuelParry();
+    }
   }
 });
 
@@ -13373,6 +13501,47 @@ if(payload.type==='villageMove'&&payload.id&&payload.id!==mpMyId){
       };
       if(typeof syncVillagePeers==='function')syncVillagePeers();
       if(typeof syncInteriorPeers==='function')syncInteriorPeers();
+    }
+  }
+  return;
+}
+if(payload.type==='villageDuel'&&payload.id&&payload.id!==mpMyId){
+  const sameSpace=((payload.interior||null)===(activeVillageInterior||null)) && (!payload.interior || (payload.room||'main')===(activeInteriorRoom||'main'));
+  if(payload.action==='parry' && mpPlayers[payload.id]){
+    if(!mpPlayers[payload.id].villageState)mpPlayers[payload.id].villageState={};
+    mpPlayers[payload.id].villageState.parryUntil=Date.now()+750;
+  }
+  if(sameSpace && travel3DViewSubmode==='village'){
+    const peersMap=activeVillageInterior?interiorPeerChars:villagePeerChars;
+    const ch=peersMap&&peersMap[String(payload.id)];
+    if(payload.action==='slash'){
+      if(ch)ch.swingTimer=0.34;
+      if(payload.targetId===mpMyId){
+        const myRoot=activeVillageInterior?interiorHeroGroup:villagePartyGroup;
+        if(ch&&myRoot)ch.root.rotation.y=Math.atan2(myRoot.position.x-ch.root.position.x,myRoot.position.z-ch.root.position.z);
+        if(payload.blocked||villageHeroDuelState.parryTimer>0){
+          playSynthSound('parry');
+          triggerBlockSparkFX();
+          spawnScenicFloatingBadge('🛡️ PARATO!', '#FFE600');
+        }else{
+          villageHeroDuelState.hitTimer=0.32;
+          playSynthSound('damage');
+          triggerSlashCutFX('monster');
+          spawnScenicFloatingBadge('💥 COLPITO DA '+(ch?ch.label:'COMPAGNO')+'!', '#FF0055');
+        }
+      }else if(payload.targetId){
+        const tch=peersMap&&peersMap[String(payload.targetId)];
+        if(ch&&tch){
+          ch.root.rotation.y=Math.atan2(tch.root.position.x-ch.root.position.x,tch.root.position.z-ch.root.position.z);
+          if(payload.blocked){tch.parryTimer=0.45;playSynthSound('parry');}
+          else{tch.hitTimer=0.32;playSynthSound('attack');}
+        }
+      }else{
+        playSynthSound('attack');
+      }
+    }else if(payload.action==='parry'){
+      if(ch)ch.parryTimer=0.75;
+      playSynthSound('parry');
     }
   }
   return;
