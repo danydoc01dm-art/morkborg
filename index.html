@@ -11433,6 +11433,7 @@ function escapeHtmlNotes(s){
   return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+let editingJourneyNoteId=null;
 function renderJourneyNotesList(){
   const c=document.getElementById('journeyNotesList');
   if(!c)return;
@@ -11450,24 +11451,35 @@ const jid=getNotesJourneyId();
     const dateStr=d.toLocaleString('it-IT',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
     const edited=n.editedAt?` · <span class="text-amber-400">mod. ${new Date(n.editedAt).toLocaleString('it-IT',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}</span>`:'';
     const isMe=n.author===me;
-    return `<div class="bg-black border border-green-900 p-3 space-y-2 font-mono text-xs">
+    const isEditing=(editingJourneyNoteId!==null&&String(n.id)===String(editingJourneyNoteId));
+    const bodyHtml=isEditing
+      ? `<div class="space-y-2">
+          <textarea id="editNoteInlineText" class="w-full h-28 p-2 bg-black border border-mbYellow font-mono text-sm text-green-300 leading-relaxed resize-y">${escapeHtmlNotes(n.text)}</textarea>
+          <div class="flex justify-end gap-2">
+            <button onclick="cancelInlineJourneyNote()" class="px-3 py-1 bg-gray-900 text-gray-300 font-bold text-xs border border-gray-700 hover:bg-gray-700">ANNULLA</button>
+            <button onclick="saveInlineJourneyNote(${n.id})" class="px-3 py-1 bg-mbYellow text-black font-bold text-xs hover:bg-white uppercase"><i class="fa-solid fa-check mr-1"></i>SALVA</button>
+          </div>
+        </div>`
+      : `<p class="text-green-300/90 whitespace-pre-wrap leading-relaxed">${escapeHtmlNotes(n.text)}</p>`;
+    return `<div class="bg-black border ${isEditing?'border-mbYellow':'border-green-900'} p-3 space-y-2 font-mono text-xs">
       <div class="flex items-center justify-between border-b border-green-900 pb-1 gap-1">
         <div class="flex items-center gap-2 min-w-0 flex-wrap">
           <span class="text-green-400 font-bold shrink-0">👤 ${escapeHtmlNotes(n.author||'?')}</span>
           <span class="text-gray-500 text-[10px] shrink-0">${dateStr}${edited}</span>
         </div>
         <div class="flex gap-0.5 shrink-0">
-          ${isMe?`<button onclick="editJourneyNote(${n.id})" class="text-mbYellow hover:text-white font-bold p-0.5" title="Modifica"><i class="fa-solid fa-pen-to-square"></i></button>`:''}
+          ${isMe&&!isEditing?`<button onclick="editJourneyNote(${n.id})" class="text-mbYellow hover:text-white font-bold p-0.5" title="Modifica"><i class="fa-solid fa-pen-to-square"></i></button>`:''}
           <button onclick="deleteJourneyNote(${n.id})" class="text-red-500 hover:text-white font-bold p-0.5" title="Elimina"><i class="fa-solid fa-trash"></i></button>
         </div>
       </div>
-      <p class="text-green-300/90 whitespace-pre-wrap leading-relaxed">${escapeHtmlNotes(n.text)}</p>
+      ${bodyHtml}
     </div>`;
   }).join('');
 }
 
 function deleteJourneyNote(id){
   if(!confirm('Eliminare questo appunto?'))return;
+  if(editingJourneyNoteId!==null&&String(editingJourneyNoteId)===String(id))editingJourneyNoteId=null;
   const jid=getNotesJourneyId();
   const arr=getJourneyNotes(jid);
   const i=arr.findIndex(n=>String(n.id)===String(id));
@@ -11478,17 +11490,32 @@ function deleteJourneyNote(id){
 }
 
 function editJourneyNote(id){
- const jid=getNotesJourneyId();
+  const jid=getNotesJourneyId();
   const arr=getJourneyNotes(jid);
   const n=arr.find(x=>String(x.id)===String(id));
   if(!n)return;
-  const v=prompt('Modifica appunto:',n.text);
-  if(v===null)return;
-  const t=v.trim();
-  if(!t)return;
+  editingJourneyNoteId=n.id;
+  renderJourneyNotesList();
+  const ta=document.getElementById('editNoteInlineText');
+  if(ta){ta.focus();ta.setSelectionRange(ta.value.length,ta.value.length);}
+}
+function saveInlineJourneyNote(id){
+  const ta=document.getElementById('editNoteInlineText');
+  if(!ta)return;
+  const t=ta.value.trim();
+  if(!t){alert('L\'appunto non può essere vuoto.');return;}
+  const jid=getNotesJourneyId();
+  const arr=getJourneyNotes(jid);
+  const n=arr.find(x=>String(x.id)===String(id));
+  if(!n){editingJourneyNoteId=null;renderJourneyNotesList();return;}
   n.text=t;
   n.editedAt=Date.now();
+  editingJourneyNoteId=null;
   safeSetItem('morkborg_notes_store',JSON.stringify(notesStore));
+  renderJourneyNotesList();
+}
+function cancelInlineJourneyNote(){
+  editingJourneyNoteId=null;
   renderJourneyNotesList();
 }
 function setNotesViewMode(m){currentNotesViewMode=m;syncNotesViewUI();}
