@@ -2178,28 +2178,41 @@ let villageHeroDuelState = { swingTimer: 0, parryTimer: 0, hitTimer: 0 };
 let __lastVillageSlashAt = 0, __lastVillageParryAt = 0;
 
 function animateDuelPose(ref, root, dState, dtFactor){
-  if(!ref || !ref.weapon || !dState) return;
+  const wep = ref && (ref.weapon || ref.weaponGroup);
+  if(!ref || !wep || !dState) return;
   const dt = 0.033 * (dtFactor || 1);
   if(dState.swingTimer > 0){
     dState.swingTimer = Math.max(0, dState.swingTimer - dt);
-    const p = 1 - (dState.swingTimer / 0.34);
-    const rx = p < 0.28 ? (p / 0.28) * 0.55 : (0.55 - ((p - 0.28) / 0.72) * 2.05);
-    ref.weapon.rotation.x = rx;
-    ref.weapon.rotation.z = -0.22 * Math.sin(p * Math.PI);
-    if(root && dState.swingTimer <= 0.01) ref.weapon.rotation.z = 0;
+    const p = 1 - (dState.swingTimer / 0.45);
+    const rx = p < 0.28 ? (p / 0.28) * 0.85 : (0.85 - ((p - 0.28) / 0.72) * 2.55);
+    wep.rotation.x = rx;
+    wep.rotation.z = -0.35 * Math.sin(p * Math.PI);
+    wep.rotation.y = 0.30 * Math.sin(p * Math.PI);
+    if(ref.body && !interiorHeroSleeping && !dState.sleeping){
+      ref.body.position.z = 0.28 * Math.sin(p * Math.PI);
+    }
+    if(dState.swingTimer <= 0.01){
+      wep.rotation.z = 0;
+      wep.rotation.y = 0;
+    }
   } else if(dState.parryTimer > 0){
     dState.parryTimer = Math.max(0, dState.parryTimer - dt);
-    ref.weapon.rotation.x = THREE.MathUtils.lerp(ref.weapon.rotation.x, -0.65, 0.35);
-    ref.weapon.rotation.z = THREE.MathUtils.lerp(ref.weapon.rotation.z, 0.88, 0.35);
+    wep.rotation.x = THREE.MathUtils.lerp(wep.rotation.x, -0.75, 0.35);
+    wep.rotation.z = THREE.MathUtils.lerp(wep.rotation.z, 0.95, 0.35);
+    wep.rotation.y = THREE.MathUtils.lerp(wep.rotation.y, 0.35, 0.35);
   } else {
-    ref.weapon.rotation.x = THREE.MathUtils.lerp(ref.weapon.rotation.x, 0, 0.22);
-    ref.weapon.rotation.z = THREE.MathUtils.lerp(ref.weapon.rotation.z, 0, 0.22);
+    wep.rotation.x = THREE.MathUtils.lerp(wep.rotation.x, 0, 0.22);
+    wep.rotation.z = THREE.MathUtils.lerp(wep.rotation.z, 0, 0.22);
+    wep.rotation.y = THREE.MathUtils.lerp(wep.rotation.y, 0, 0.22);
+    if(ref.body && !interiorHeroSleeping && !dState.sleeping){
+      ref.body.position.z = THREE.MathUtils.lerp(ref.body.position.z, 0, 0.22);
+    }
   }
   if(dState.hitTimer > 0){
     dState.hitTimer = Math.max(0, dState.hitTimer - dt);
     const hp = Math.sin((dState.hitTimer / 0.32) * Math.PI);
-    if(ref.body) ref.body.rotation.x = 0.32 * hp;
-  } else if(ref.body && !interiorHeroSleeping){
+    if(ref.body) ref.body.rotation.x = 0.35 * hp;
+  } else if(ref.body && !interiorHeroSleeping && !dState.sleeping){
     ref.body.rotation.x = THREE.MathUtils.lerp(ref.body.rotation.x, 0, 0.2);
   }
 }
@@ -2214,7 +2227,7 @@ function triggerVillageDuelSlash(){
 
   const myRoot = activeVillageInterior ? interiorHeroGroup : villagePartyGroup;
   const peersMap = activeVillageInterior ? interiorPeerChars : villagePeerChars;
-  villageHeroDuelState.swingTimer = 0.34;
+  villageHeroDuelState.swingTimer = 0.45;
   villageHeroDuelState.parryTimer = 0;
 
   let nearestPid = null, nearestDist = 2.75, nearestCh = null;
@@ -2234,17 +2247,13 @@ function triggerVillageDuelSlash(){
     const peerParryUntil = (pObj && pObj.villageState && pObj.villageState.parryUntil) || 0;
     blocked = (nearestCh.parryTimer > 0 || peerParryUntil > now);
     if(blocked){
-      playSynthSound('parry');
       triggerBlockSparkFX();
       spawnScenicFloatingBadge('🛡️ PARATO DA ' + (nearestCh.label||'COMPAGNO') + '!', '#FFE600');
     } else {
       nearestCh.hitTimer = 0.32;
-      playSynthSound('attack');
       triggerSlashCutFX('player');
       spawnScenicFloatingBadge('⚔️ COLPITO: ' + (nearestCh.label||'COMPAGNO') + '!', '#FF0055');
     }
-  } else {
-    playSynthSound('attack');
   }
 
   if(typeof mpIsConnected==='function'&&mpIsConnected()&&mpMyId){
@@ -2271,7 +2280,6 @@ function triggerVillageDuelParry(){
 
   villageHeroDuelState.parryTimer = 0.75;
   villageHeroDuelState.swingTimer = 0;
-  playSynthSound('parry');
   if(typeof mpIsConnected==='function'&&mpIsConnected()&&mpMyId){
     if(mpPlayers[mpMyId]&&mpPlayers[mpMyId].villageState) mpPlayers[mpMyId].villageState.parryUntil = now + 750;
     mpBroadcastToRoom({
@@ -13515,17 +13523,15 @@ if(payload.type==='villageDuel'&&payload.id&&payload.id!==mpMyId){
     const peersMap=activeVillageInterior?interiorPeerChars:villagePeerChars;
     const ch=peersMap&&peersMap[String(payload.id)];
     if(payload.action==='slash'){
-      if(ch)ch.swingTimer=0.34;
+      if(ch)ch.swingTimer=0.45;
       if(payload.targetId===mpMyId){
         const myRoot=activeVillageInterior?interiorHeroGroup:villagePartyGroup;
         if(ch&&myRoot)ch.root.rotation.y=Math.atan2(myRoot.position.x-ch.root.position.x,myRoot.position.z-ch.root.position.z);
         if(payload.blocked||villageHeroDuelState.parryTimer>0){
-          playSynthSound('parry');
           triggerBlockSparkFX();
           spawnScenicFloatingBadge('🛡️ PARATO!', '#FFE600');
         }else{
           villageHeroDuelState.hitTimer=0.32;
-          playSynthSound('damage');
           triggerSlashCutFX('monster');
           spawnScenicFloatingBadge('💥 COLPITO DA '+(ch?ch.label:'COMPAGNO')+'!', '#FF0055');
         }
@@ -13533,15 +13539,12 @@ if(payload.type==='villageDuel'&&payload.id&&payload.id!==mpMyId){
         const tch=peersMap&&peersMap[String(payload.targetId)];
         if(ch&&tch){
           ch.root.rotation.y=Math.atan2(tch.root.position.x-ch.root.position.x,tch.root.position.z-ch.root.position.z);
-          if(payload.blocked){tch.parryTimer=0.45;playSynthSound('parry');}
-          else{tch.hitTimer=0.32;playSynthSound('attack');}
+          if(payload.blocked){tch.parryTimer=0.45;}
+          else{tch.hitTimer=0.32;}
         }
-      }else{
-        playSynthSound('attack');
       }
     }else if(payload.action==='parry'){
       if(ch)ch.parryTimer=0.75;
-      playSynthSound('parry');
     }
   }
   return;
