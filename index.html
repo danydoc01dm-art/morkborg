@@ -2021,9 +2021,158 @@ let stormLightningTimer = 4.5, stormFlashIntensity = 0;
 
 let villageBuildingMeshes = [], villagePOIRings = [];
 let villagePartyGroup = null, villageHeroRef = null;
+let villagePeerChars = {}, interiorPeerChars = {};
 let travel3DInteriorGroup = null, activeVillageInterior = null, activeInteriorRoom = 'main';
 let interiorHeroGroup = null, interiorHeroRef = null, interiorMoveTarget = null, interiorPendingObj = null;
 let interiorHeroSleeping = false, interiorBedPos = null;
+
+function mpGetMyVillageColor(){
+  if(typeof mpPlayers==='object'&&typeof mpMyId!=='undefined'&&mpMyId&&mpPlayers[mpMyId]&&mpPlayers[mpMyId].color){
+    return mpPlayers[mpMyId].color;
+  }
+  return 0xffe600;
+}
+function mpGetMyVillageState(){
+  if(activeVillageInterior){
+    const tx=(interiorMoveTarget&&interiorMoveTarget.x!=null)?interiorMoveTarget.x:(interiorHeroGroup?interiorHeroGroup.position.x:0);
+    const tz=(interiorMoveTarget&&interiorMoveTarget.z!=null)?interiorMoveTarget.z:(interiorHeroGroup?interiorHeroGroup.position.z:3.2);
+    return{
+      x:+Number(tx||0).toFixed(2),
+      z:+Number(tz||0).toFixed(2),
+      interior:String(activeVillageInterior),
+      room:String(activeInteriorRoom||'main'),
+      sleeping:!!interiorHeroSleeping,
+      ts:Date.now()
+    };
+  }
+  const vx=(villageMoveTarget&&villageMoveTarget.x!=null)?villageMoveTarget.x:(villagePartyGroup?villagePartyGroup.position.x:((travel3DState&&travel3DState.villagePartyPos&&travel3DState.villagePartyPos.x)||0));
+  const vz=(villageMoveTarget&&villageMoveTarget.z!=null)?villageMoveTarget.z:(villagePartyGroup?villagePartyGroup.position.z:((travel3DState&&travel3DState.villagePartyPos&&travel3DState.villagePartyPos.z)||4.5));
+  return{
+    x:+Number(vx||0).toFixed(2),
+    z:+Number(vz||0).toFixed(2),
+    interior:null,
+    room:'main',
+    sleeping:false,
+    ts:Date.now()
+  };
+}
+function mpBroadcastVillageMove(){
+  if(typeof mpIsConnected!=='function'||!mpIsConnected()||!mpMyId)return;
+  const vs=mpGetMyVillageState();
+  if(mpPlayers[mpMyId])mpPlayers[mpMyId].villageState=vs;
+  mpBroadcastToRoom(Object.assign({type:'villageMove',id:mpMyId},vs));
+}
+function createVillagePeerMesh(p, idx, isInterior){
+  const col=sanitizeCssColor(p.color,'#FFE600');
+  const label=(p.charName&&p.charName!=='—'&&p.charName!=='???')?p.charName:(p.name||'PG');
+  const root=new THREE.Group();
+  root.add(makeContactShadowMesh(isInterior?1.05:1.15, isInterior?0.58:0.62));
+  const built=buildScenicHumanoidBody(col, idx+1, false);
+  built.body.rotation.y=Math.PI;
+  const ring=new THREE.Mesh(
+    new THREE.RingGeometry(isInterior?0.36:0.40, isInterior?0.46:0.50, 20),
+    new THREE.MeshBasicMaterial({color:col,side:THREE.DoubleSide,transparent:true,opacity:0.85})
+  );
+  ring.rotation.x=-Math.PI/2;
+  ring.position.y=0.05;
+  const sprite=make3DTextSprite(label, col, 'rgba(10,10,14,0.82)', 0.34);
+  sprite.position.set(0, 2.08, 0);
+  root.add(built.body, ring, sprite);
+  return{root, body:built.body, legL:built.legL, legR:built.legR, cape:built.cape, ring, sprite, color:col, label, targetX:0, targetZ:0, sleeping:false};
+}
+function syncVillagePeers(){
+  if(!travel3DVillageGroup||typeof mpPlayers!=='object')return;
+  const activeIds=new Set();
+  const peers=Object.values(mpPlayers).filter(p=>p&&p.id&&p.id!==mpMyId);
+  peers.forEach((p, idx)=>{
+    const pid=String(p.id);
+    activeIds.add(pid);
+    const vs=p.villageState||{x:(idx%2===0?-1.5:1.5),z:4.2+Math.floor(idx/2)*1.1,interior:null};
+    const col=sanitizeCssColor(p.color,'#FFE600');
+    const label=(p.charName&&p.charName!=='—'&&p.charName!=='???')?p.charName:(p.name||'PG');
+    let ch=villagePeerChars[pid];
+    if(ch && (ch.color!==col || ch.label!==label)){
+      travel3DVillageGroup.remove(ch.root);
+      if(typeof dispose3DObject==='function')dispose3DObject(ch.root);
+      delete villagePeerChars[pid];
+      ch=null;
+    }
+    if(vs.interior){
+      if(ch)ch.root.visible=false;
+      return;
+    }
+    const tx=Math.max(-18.2,Math.min(18.2,Number(vs.x)||0));
+    const tz=Math.max(-18.2,Math.min(18.2,Number(vs.z)||4.5));
+    if(!ch){
+      ch=createVillagePeerMesh(p, idx, false);
+      ch.root.position.set(tx, 0, tz);
+      ch.targetX=tx; ch.targetZ=tz;
+      travel3DVillageGroup.add(ch.root);
+      villagePeerChars[pid]=ch;
+    }else{
+      ch.root.visible=true;
+      ch.targetX=tx; ch.targetZ=tz;
+    }
+  });
+  Object.keys(villagePeerChars).forEach(pid=>{
+    if(!activeIds.has(pid)){
+      const ch=villagePeerChars[pid];
+      if(ch&&ch.root){
+        travel3DVillageGroup.remove(ch.root);
+        if(typeof dispose3DObject==='function')dispose3DObject(ch.root);
+      }
+      delete villagePeerChars[pid];
+    }
+  });
+}
+function syncInteriorPeers(){
+  if(!travel3DInteriorGroup||!activeVillageInterior||typeof mpPlayers!=='object')return;
+  const curInt=String(activeVillageInterior);
+  const curRoom=String(activeInteriorRoom||'main');
+  const activeIds=new Set();
+  const peers=Object.values(mpPlayers).filter(p=>p&&p.id&&p.id!==mpMyId);
+  peers.forEach((p, idx)=>{
+    const pid=String(p.id);
+    activeIds.add(pid);
+    const vs=p.villageState;
+    const sameRoom=!!(vs&&vs.interior===curInt&&(vs.room||'main')===curRoom);
+    const col=sanitizeCssColor(p.color,'#FFE600');
+    const label=(p.charName&&p.charName!=='—'&&p.charName!=='???')?p.charName:(p.name||'PG');
+    let ch=interiorPeerChars[pid];
+    if(ch && (ch.color!==col || ch.label!==label)){
+      travel3DInteriorGroup.remove(ch.root);
+      if(typeof dispose3DObject==='function')dispose3DObject(ch.root);
+      delete interiorPeerChars[pid];
+      ch=null;
+    }
+    if(!sameRoom){
+      if(ch)ch.root.visible=false;
+      return;
+    }
+    const tx=Math.max(-4.1,Math.min(4.1,Number(vs.x)||0));
+    const tz=Math.max(-4.0,Math.min(4.0,Number(vs.z)||3.0));
+    if(!ch){
+      ch=createVillagePeerMesh(p, idx, true);
+      ch.root.position.set(tx, 0, tz);
+      ch.targetX=tx; ch.targetZ=tz; ch.sleeping=!!vs.sleeping;
+      travel3DInteriorGroup.add(ch.root);
+      interiorPeerChars[pid]=ch;
+    }else{
+      ch.root.visible=true;
+      ch.targetX=tx; ch.targetZ=tz; ch.sleeping=!!vs.sleeping;
+    }
+  });
+  Object.keys(interiorPeerChars).forEach(pid=>{
+    if(!activeIds.has(pid)){
+      const ch=interiorPeerChars[pid];
+      if(ch&&ch.root){
+        travel3DInteriorGroup.remove(ch.root);
+        if(typeof dispose3DObject==='function')dispose3DObject(ch.root);
+      }
+      delete interiorPeerChars[pid];
+    }
+  });
+}
 let interiorFlames = [], interiorInteractables = [], interiorFloorMesh = null, interiorTargetMarker = null, hoveredInteriorObj = null;
 let villageSmokeParticles = null, villageSmokeGeo = null, villageBanners = [], villageNooseMesh = null, villageWellWater = null;
 const scenicTexCache = {};
@@ -3267,8 +3416,7 @@ function setVillageMoveTarget(x, z, poiId, broadcast){
   if(!poiId && travel3DViewSubmode === 'village' && !(travel3DState && travel3DState.campActive)){
     closeActionDock();
   }
-
-  // Nel borgo ogni giocatore si muove e interagisce in autonomia locale (nessun broadcast di posizione)
+  if(broadcast) mpBroadcastVillageMove();
 }
 
 function initMarkerInteraction(){
@@ -5867,15 +6015,17 @@ function buildVillageScene(variant){
 
   villageCrows = buildScenicCrowFlock(travel3DVillageGroup, 5, 16, 13.0);
 
+  villagePeerChars = {};
   villagePartyGroup = new THREE.Group();
   villagePartyGroup.add(makeContactShadowMesh(1.15, 0.62));
-  const vBuilt = buildScenicHumanoidBody(0xffe600, 0, false);
+  const myVCol = mpGetMyVillageColor();
+  const vBuilt = buildScenicHumanoidBody(myVCol, 0, false);
   vBuilt.body.rotation.y = Math.PI;
   villageHeroRef = vBuilt;
 
   const vRing = new THREE.Mesh(
     new THREE.RingGeometry(0.4, 0.5, 20),
-    new THREE.MeshBasicMaterial({ color: 0xffe600, side: THREE.DoubleSide, transparent: true, opacity: 0.85 })
+    new THREE.MeshBasicMaterial({ color: myVCol, side: THREE.DoubleSide, transparent: true, opacity: 0.85 })
   );
   vRing.rotation.x = -Math.PI / 2;
   vRing.position.y = 0.05;
@@ -5887,6 +6037,7 @@ function buildVillageScene(variant){
   const initPos = (travel3DState && travel3DState.villagePartyPos) ? travel3DState.villagePartyPos : { x: 0, z: 4.5 };
   villagePartyGroup.position.set(Math.max(-8, Math.min(8, initPos.x || 0)), 0, Math.max(-6, Math.min(8, initPos.z || 4.5)));
   travel3DVillageGroup.add(villagePartyGroup);
+  syncVillagePeers();
 }
 
 function buildVillageBuilding(id, variant){
@@ -8907,6 +9058,9 @@ function enterVillageInterior(poiId, roomKey){
   playSynthSound('click');
   const cfg = getInteriorRoomConfig(poiId);
   spawnScenicFloatingBadge(activeInteriorRoom === 'prison' ? '⛓️ SEGRETE & PRIGIONI' : (activeInteriorRoom === 'sub' ? cfg.subTitle : cfg.mainTitle), activeInteriorRoom === 'prison' ? '#ef4444' : '#FFE600');
+  syncInteriorPeers();
+  syncVillagePeers();
+  mpBroadcastVillageMove();
 }
 
 function switchInteriorRoom(targetRoom){
@@ -8922,9 +9076,12 @@ function exitVillageInterior(){
   interiorHeroSleeping = false;
   interiorMoveTarget = null;
   interiorPendingObj = null;
+  interiorPeerChars = {};
 
   if(travel3DInteriorGroup) travel3DInteriorGroup.visible = false;
   if(travel3DVillageGroup) travel3DVillageGroup.visible = (travel3DViewSubmode === 'village');
+  syncVillagePeers();
+  mpBroadcastVillageMove();
 
   const exBtn = document.getElementById('villageExitInteriorBtn');
   if(exBtn) exBtn.classList.add('hidden');
@@ -9021,12 +9178,14 @@ function addInteriorShellAndHero(opts){
   interiorTargetMarker.rotation.x = -Math.PI / 2; interiorTargetMarker.position.set(0, 0.05, 0); interiorTargetMarker.visible = false;
   travel3DInteriorGroup.add(interiorTargetMarker);
 
+  interiorPeerChars = {};
   interiorHeroGroup = new THREE.Group();
   interiorHeroGroup.add(makeContactShadowMesh(1.05, 0.58));
-  const built = buildScenicHumanoidBody(0xffe600, 0, false);
+  const myICol = mpGetMyVillageColor();
+  const built = buildScenicHumanoidBody(myICol, 0, false);
   built.body.rotation.y = Math.PI;
   interiorHeroRef = built;
-  const hRing = new THREE.Mesh(new THREE.RingGeometry(0.36, 0.46, 20), new THREE.MeshBasicMaterial({ color: 0xffe600, side: THREE.DoubleSide, transparent: true, opacity: 0.8 }));
+  const hRing = new THREE.Mesh(new THREE.RingGeometry(0.36, 0.46, 20), new THREE.MeshBasicMaterial({ color: myICol, side: THREE.DoubleSide, transparent: true, opacity: 0.8 }));
   hRing.rotation.x = -Math.PI / 2; hRing.position.y = 0.04;
   interiorHeroGroup.add(built.body, hRing);
   interiorHeroGroup.position.set(0, 0, 3.2);
@@ -9709,6 +9868,7 @@ function handleInteriorViewportClick(event){
         interiorTargetMarker.visible = true;
       }
       playSynthSound('click');
+      mpBroadcastVillageMove();
       if(d.interiorObjId === 'door'){
         spawnScenicFloatingBadge('🚪 VERSO L\'USCITA', '#FFE600');
       } else if(d.interiorObjId === 'portal_sub' || d.interiorObjId === 'portal_main' || d.interiorObjId === 'portal_prison'){
@@ -9735,6 +9895,7 @@ function handleInteriorViewportClick(event){
       }
       playSynthSound('click');
       closeActionDock();
+      mpBroadcastVillageMove();
     }
   }
 }
@@ -9997,6 +10158,7 @@ function tavernSleepInBed(){
   playSynthSound('darkness');
   spawnScenicFloatingBadge('💤 Ti sdrai sul giaciglio nella camera di Pasqval', '#a855f7');
   interactInteriorObject('bed');
+  mpBroadcastVillageMove();
 }
 
 function tavernWakeUp(silent){
@@ -10011,6 +10173,7 @@ function tavernWakeUp(silent){
     spawnScenicFloatingBadge('👁️ Ti alzi dal letto', '#FFE600');
     interactInteriorObject('bed');
   }
+  mpBroadcastVillageMove();
 }
 
 function cathedralReadPsalm(){
@@ -10089,6 +10252,41 @@ function animateInteriorLoop(dtFactor){
     interiorHeroGroup.position.y = Math.sin(travel3DClock * 1.8) * 0.01;
     if(interiorHeroRef.legL) interiorHeroRef.legL.rotation.x = THREE.MathUtils.lerp(interiorHeroRef.legL.rotation.x, 0, 0.18);
     if(interiorHeroRef.legR) interiorHeroRef.legR.rotation.x = THREE.MathUtils.lerp(interiorHeroRef.legR.rotation.x, 0, 0.18);
+  }
+
+  if(interiorPeerChars){
+    Object.values(interiorPeerChars).forEach((ch, idx)=>{
+      if(!ch||!ch.root||!ch.root.visible)return;
+      if(ch.sleeping){
+        ch.body.rotation.x=THREE.MathUtils.lerp(ch.body.rotation.x,-Math.PI/2,0.14);
+        ch.body.position.y=THREE.MathUtils.lerp(ch.body.position.y,0.12,0.14);
+        if(interiorBedPos)ch.root.position.set(interiorBedPos.x, interiorBedPos.y, interiorBedPos.z);
+        if(ch.legL)ch.legL.rotation.x=0;
+        if(ch.legR)ch.legR.rotation.x=0;
+        return;
+      }
+      ch.body.rotation.x=THREE.MathUtils.lerp(ch.body.rotation.x,0,0.16);
+      ch.body.position.y=THREE.MathUtils.lerp(ch.body.position.y,0,0.16);
+      const dx=ch.targetX-ch.root.position.x;
+      const dz=ch.targetZ-ch.root.position.z;
+      const dist=Math.hypot(dx,dz);
+      if(dist>0.12){
+        const step=Math.min(0.10*dtFactor,dist);
+        ch.root.position.x+=(dx/dist)*step;
+        ch.root.position.z+=(dz/dist)*step;
+        ch.root.rotation.y=Math.atan2(dx,dz);
+        const st=Math.sin(travel3DClock*6.0+idx*0.9);
+        ch.root.position.y=Math.abs(st*0.035);
+        if(ch.legL)ch.legL.rotation.x=st*0.5;
+        if(ch.legR)ch.legR.rotation.x=-st*0.5;
+        if(ch.cape)ch.cape.rotation.x=0.22+Math.abs(st)*0.12;
+      }else{
+        ch.root.position.set(ch.targetX,0,ch.targetZ);
+        ch.root.position.y=Math.sin(travel3DClock*1.8+idx)*0.01;
+        if(ch.legL)ch.legL.rotation.x=THREE.MathUtils.lerp(ch.legL.rotation.x,0,0.18);
+        if(ch.legR)ch.legR.rotation.x=THREE.MathUtils.lerp(ch.legR.rotation.x,0,0.18);
+      }
+    });
   }
 }
 
@@ -10527,6 +10725,30 @@ function animateVillageLoop(dtFactor){
   } else if(villageHeroRef){
     if(villageHeroRef.legL) villageHeroRef.legL.rotation.x = THREE.MathUtils.lerp(villageHeroRef.legL.rotation.x, 0, 0.15);
     if(villageHeroRef.legR) villageHeroRef.legR.rotation.x = THREE.MathUtils.lerp(villageHeroRef.legR.rotation.x, 0, 0.15);
+  }
+
+  if(villagePeerChars){
+    Object.values(villagePeerChars).forEach((ch, idx)=>{
+      if(!ch||!ch.root||!ch.root.visible)return;
+      const dx=ch.targetX-ch.root.position.x;
+      const dz=ch.targetZ-ch.root.position.z;
+      const dist=Math.hypot(dx,dz);
+      if(dist>0.14){
+        const step=Math.min(0.12*dtFactor,dist);
+        ch.root.position.x+=(dx/dist)*step;
+        ch.root.position.z+=(dz/dist)*step;
+        ch.root.rotation.y=Math.atan2(dx,dz);
+        const st=Math.sin(travel3DClock*5.5+idx*0.9);
+        ch.root.position.y=Math.abs(st*0.04);
+        if(ch.legL)ch.legL.rotation.x=st*0.5;
+        if(ch.legR)ch.legR.rotation.x=-st*0.5;
+        if(ch.cape)ch.cape.rotation.x=0.22+Math.abs(st)*0.14;
+      }else{
+        ch.root.position.set(ch.targetX,0,ch.targetZ);
+        if(ch.legL)ch.legL.rotation.x=THREE.MathUtils.lerp(ch.legL.rotation.x,0,0.15);
+        if(ch.legR)ch.legR.rotation.x=THREE.MathUtils.lerp(ch.legR.rotation.x,0,0.15);
+      }
+    });
   }
 
   if(villageBanners && villageBanners.length){
@@ -12662,7 +12884,7 @@ function mpReclaimHost(){
   mpApplyRoleTransition('host',mpMyId,'👑 SEI TORNATO MASTER!');
 }
 function mpCopyRoomCode(){if(!mpRoomCode)return;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(mpRoomCode).then(()=>{triggerProphecyFlash('📋 COPIATO: '+mpRoomCode,'fa-copy',2000);}).catch(()=>prompt('Copia codice stanza:',mpRoomCode));}else{prompt('Copia codice stanza:',mpRoomCode);}}
-function mpBuildPlayerSnapshot(e={}){const pend=(dungeonState.encounters||[]).filter(en=>en&&en._local).map(en=>{const c=Object.assign({},en);delete c._local;return c;});return{id:mpMyId,name:mpMyName,color:(mpPlayers[mpMyId]&&mpPlayers[mpMyId].color)||MP_COLORS[0],charName:state.name||'???',hp:state.hp,maxHp:state.maxHp,tokenX:(typeof dungeonLocalToken!=='undefined'&&dungeonLocalToken.x!=null)?dungeonLocalToken.x:((mpPlayers[mpMyId]&&mpPlayers[mpMyId].tokenX!=null)?mpPlayers[mpMyId].tokenX:.5),tokenY:(typeof dungeonLocalToken!=='undefined'&&dungeonLocalToken.y!=null)?dungeonLocalToken.y:((mpPlayers[mpMyId]&&mpPlayers[mpMyId].tokenY!=null)?mpPlayers[mpMyId].tokenY:.5),isHost:mpIsHost(),isCreator:!!mpIsCreator,pendingEncounters:pend.length?pend:null,...e};}
+function mpBuildPlayerSnapshot(e={}){const pend=(dungeonState.encounters||[]).filter(en=>en&&en._local).map(en=>{const c=Object.assign({},en);delete c._local;return c;});return{id:mpMyId,name:mpMyName,color:(mpPlayers[mpMyId]&&mpPlayers[mpMyId].color)||MP_COLORS[0],charName:state.name||'???',hp:state.hp,maxHp:state.maxHp,tokenX:(typeof dungeonLocalToken!=='undefined'&&dungeonLocalToken.x!=null)?dungeonLocalToken.x:((mpPlayers[mpMyId]&&mpPlayers[mpMyId].tokenX!=null)?mpPlayers[mpMyId].tokenX:.5),tokenY:(typeof dungeonLocalToken!=='undefined'&&dungeonLocalToken.y!=null)?dungeonLocalToken.y:((mpPlayers[mpMyId]&&mpPlayers[mpMyId].tokenY!=null)?mpPlayers[mpMyId].tokenY:.5),villageState:(typeof mpGetMyVillageState==='function')?mpGetMyVillageState():null,isHost:mpIsHost(),isCreator:!!mpIsCreator,pendingEncounters:pend.length?pend:null,...e};}
 function mpRoomChannel(c){return'mork'+String(c||'').toUpperCase().replace(/[^A-Z0-9]/g,'');}
 let mpSendQueue=[];
 function mpWsSend(o){
@@ -12929,7 +13151,7 @@ if(data.auth){
     if(mpIsHost()&&p.id!==mpMyId)p.isHost=false;
     if(!mpPlayers[p.id]){const u=Object.values(mpPlayers).map(x=>x.color);p.color=p.color||MP_COLORS.find(c=>!u.includes(c))||MP_COLORS[Object.keys(mpPlayers).length%MP_COLORS.length];}
     mpPlayers[p.id]=Object.assign({},mpPlayers[p.id]||{},p);
-    mpUpdateRoomUI();renderMapTokens();
+    mpUpdateRoomUI();renderMapTokens();if(typeof syncVillagePeers==='function')syncVillagePeers();if(typeof syncInteriorPeers==='function')syncInteriorPeers();
     if(mpIsHost()){mpScheduleHostBroadcast(120,{forceJourneys:true});}
     return;
   }
@@ -12982,6 +13204,7 @@ if(data.auth){
       myServerSide.tokenX=(myLocal.tokenX!=null)?myLocal.tokenX:.5;
       myServerSide.tokenY=(myLocal.tokenY!=null)?myLocal.tokenY:.5;
       myServerSide._lastTokenTs=myLocal._lastTokenTs||myServerSide._lastTokenTs;
+      if(typeof mpGetMyVillageState==='function')myServerSide.villageState=mpGetMyVillageState();
     }
     if(!mpIsHost()&&myServerSide){
       const authName=state.name||'???';
@@ -12996,7 +13219,7 @@ if(data.auth){
     }
   }
    if(payload.shared&&!mpIsHost()){mpShared=payload.shared;mpApplySharedState(payload.shared);}
-  mpRenderPlayersList();renderMapTokens();return;
+  mpRenderPlayersList();renderMapTokens();if(typeof syncVillagePeers==='function')syncVillagePeers();if(typeof syncInteriorPeers==='function')syncInteriorPeers();return;
 }
   if(payload.type==='weather'&&payload.weather){
     if(!mpIsAuthorizedHostSender(payload))return;
@@ -13009,7 +13232,7 @@ if(data.auth){
     mpBroadcastToRoom({type:'hello',player:snap});
     return;
   }
-  if(payload.type==='playerUpdate'&&payload.player){const p=payload.player;if(p.id){if(mpIsHost()&&p.id!==mpMyId)p.isHost=false;mpPlayers[p.id]=Object.assign({},mpPlayers[p.id]||{},p);mpUpdateRoomUI();renderMapTokens();if(mpIsHost())mpScheduleHostBroadcast(1500);}return;}
+  if(payload.type==='playerUpdate'&&payload.player){const p=payload.player;if(p.id){if(mpIsHost()&&p.id!==mpMyId)p.isHost=false;mpPlayers[p.id]=Object.assign({},mpPlayers[p.id]||{},p);mpUpdateRoomUI();renderMapTokens();if(typeof syncVillagePeers==='function')syncVillagePeers();if(typeof syncInteriorPeers==='function')syncInteriorPeers();if(mpIsHost())mpScheduleHostBroadcast(1500);}return;}
 if(payload.type==='dungeonRevealAll'){
   if(!mpIsAuthorizedHostSender(payload))return;
   /* FIX: il master ha rivelato tutto → dungeon completato e sbloccato per tutti */
@@ -13135,8 +13358,26 @@ if(payload.type==='clientSetRoadSpeed'&&mpIsHost()&&!masterOnly3D){
   setRoadSpeed(payload.speed, true);
   return;
 }
+if(payload.type==='villageMove'&&payload.id&&payload.id!==mpMyId){
+  const pid=String(payload.id);
+  if(mpPlayers[pid]){
+    const prevTs=(mpPlayers[pid].villageState&&mpPlayers[pid].villageState.ts)||0;
+    if((payload.ts||0)>=prevTs){
+      mpPlayers[pid].villageState={
+        x:Number(payload.x)||0,
+        z:Number(payload.z)||0,
+        interior:payload.interior||null,
+        room:payload.room||'main',
+        sleeping:!!payload.sleeping,
+        ts:payload.ts||Date.now()
+      };
+      if(typeof syncVillagePeers==='function')syncVillagePeers();
+      if(typeof syncInteriorPeers==='function')syncInteriorPeers();
+    }
+  }
+  return;
+}
 if(payload.type==='clientVillageMove'){
-  // Nel borgo ogni giocatore si muove in autonomia locale senza sincronizzazione di posizione
   return;
 }
 if(payload.type==='scenicCombatAction'){
@@ -13187,7 +13428,7 @@ if(payload.type==='ping'){
   }
   return;
 }
-  if(payload.type==='leave'&&payload.id){delete mpPlayers[payload.id];mpUpdateRoomUI();renderMapTokens();if(mpIsHost())mpScheduleHostBroadcast(80);return;}
+  if(payload.type==='leave'&&payload.id){delete mpPlayers[payload.id];mpUpdateRoomUI();renderMapTokens();if(typeof syncVillagePeers==='function')syncVillagePeers();if(typeof syncInteriorPeers==='function')syncInteriorPeers();if(mpIsHost())mpScheduleHostBroadcast(80);return;}
   if(payload.type==='mapChunk'&&payload.mapId!=null&&payload.index!=null){
     if(mpIsHost())return;
     if(payload.txId&&__mpIgnoredMapTx[payload.txId])return;
@@ -14257,7 +14498,7 @@ function mpRequestMapNow(){if(!mpIsConnected()){alert('Non sei in una stanza.');
 function mpShowRemoteMapPanel(){const p=document.getElementById('mpRemoteMapPanel');if(p)p.classList.toggle('hidden');}
 function mpSendRemoteMapUrl(){if(!mpIsHost()||!mpAuthOk){alert('Solo il Master può inviare la mappa.');return;}const rawU=(document.getElementById('mpRemoteMapUrl')&&document.getElementById('mpRemoteMapUrl').value||'').trim();const u=sanitizeImgUrl(rawU);if(!u||!/^https?:\/\//i.test(u)){alert('Inserisci un URL http:// o https:// valido.');return;}if(location.protocol==='https:'&&/^http:\/\//i.test(u)){alert('⚠️ Su siti HTTPS usa preferibilmente un URL https:// altrimenti il browser può bloccare l\'immagine.');}const obj={id:'remote_'+uid(),name:'Mappa Remota',url:u,isDungeon:false,isRemote:true};mpShared.travelMap=obj;mpShared.map=obj;mpHostBroadcast();mpBroadcastToRoom({type:'mapRemoteUrl',id:obj.id,name:obj.name,url:u,isDungeon:false});mpApplyReceivedMap(obj.id,obj.name,u,false,{force:true});mpSetStatus('✅ URL mappa inviato');}
 function mpPushMyCharacter(){const snap=mpBuildPlayerSnapshot();mpPlayers[mpMyId]=Object.assign({},mpPlayers[mpMyId]||{},snap,{isHost:mpIsHost()});if(mpIsHost())mpHostBroadcast();else mpBroadcastToRoom({type:'playerUpdate',player:mpPlayers[mpMyId]});triggerProphecyFlash('📤 SCHEDA INVIATA','fa-upload',2000);mpUpdateRoomUI();renderMapTokens();}
-function mpLeaveRoom(){try{mpBroadcastToRoom({type:'leave',id:mpMyId});}catch(e){}stopHeartbeat();if(mpHostBroadcastDebounce){clearTimeout(mpHostBroadcastDebounce);mpHostBroadcastDebounce=null;}__mpHostBroadcastDueAt=0;__mpPendingForceJourneys=false;if(__mpAuthFallbackTimer){clearTimeout(__mpAuthFallbackTimer);__mpAuthFallbackTimer=null;}if(__mpClientReqTimer){clearTimeout(__mpClientReqTimer);__mpClientReqTimer=null;}if(mpBroadcastTimer){clearInterval(mpBroadcastTimer);mpBroadcastTimer=null;}__lastClientTravelPhase=null;__lastAnimatedPhaseKey=null;try{if(mpWs){mpWs.onclose=null;mpWs.onerror=null;mpWs.onmessage=null;mpWs.close();}}catch(e){}mpWs=null;mpRole=null;mpIsCreator=false;mpHostId=null;__mpLastBroadcastJourneysHash=null;mpRoomCode=null;mpMyId=null;mpMySid=null;mpAuthOk=false;__mpConnecting=false;mpPlayers={};mpShared={map:null,travelMap:null,dungeonMap:null,travel:null,weather:'sereno',darknessActive:false};mpClearMapRuntimeState();mpSendQueue=[];const wasHost=mpIsHost();mpClearSession();mpUpdateRoomUI();mpSetStatus('Disconnesso');if(wasHost)setTimeout(()=>{triggerProphecyFlash('💾 CONSIGLIO: ESPORTA I DATI DELLA SESSIONE','fa-floppy-disk',4000);},600);renderMapTokens();updateMapDropdownOptions();renderMapsGallery();renderDungeonMapGallery();updateSubtabCounts();restoreActiveAndDungeonMaps();rebuild3DRoute();}
+function mpLeaveRoom(){try{mpBroadcastToRoom({type:'leave',id:mpMyId});}catch(e){}stopHeartbeat();if(mpHostBroadcastDebounce){clearTimeout(mpHostBroadcastDebounce);mpHostBroadcastDebounce=null;}__mpHostBroadcastDueAt=0;__mpPendingForceJourneys=false;if(__mpAuthFallbackTimer){clearTimeout(__mpAuthFallbackTimer);__mpAuthFallbackTimer=null;}if(__mpClientReqTimer){clearTimeout(__mpClientReqTimer);__mpClientReqTimer=null;}if(mpBroadcastTimer){clearInterval(mpBroadcastTimer);mpBroadcastTimer=null;}__lastClientTravelPhase=null;__lastAnimatedPhaseKey=null;try{if(mpWs){mpWs.onclose=null;mpWs.onerror=null;mpWs.onmessage=null;mpWs.close();}}catch(e){}mpWs=null;mpRole=null;mpIsCreator=false;mpHostId=null;__mpLastBroadcastJourneysHash=null;mpRoomCode=null;mpMyId=null;mpMySid=null;mpAuthOk=false;__mpConnecting=false;mpPlayers={};mpShared={map:null,travelMap:null,dungeonMap:null,travel:null,weather:'sereno',darknessActive:false};mpClearMapRuntimeState();mpSendQueue=[];const wasHost=mpIsHost();mpClearSession();mpUpdateRoomUI();mpSetStatus('Disconnesso');if(wasHost)setTimeout(()=>{triggerProphecyFlash('💾 CONSIGLIO: ESPORTA I DATI DELLA SESSIONE','fa-floppy-disk',4000);},600);renderMapTokens();if(typeof syncVillagePeers==='function')syncVillagePeers();if(typeof syncInteriorPeers==='function')syncInteriorPeers();updateMapDropdownOptions();renderMapsGallery();renderDungeonMapGallery();updateSubtabCounts();restoreActiveAndDungeonMaps();rebuild3DRoute();}
 let __renderMapTokensScheduled=false;
 function renderMapTokens(){
   if(__renderMapTokensScheduled)return;
