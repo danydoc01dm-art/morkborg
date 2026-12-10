@@ -1640,7 +1640,7 @@ let travel3DState={id:"default_journey",origin:"Galgenbeck",destination:"Schlesw
 let savedJourneys=[],monsters=[],notesStore={},currentNotesViewMode='current';
 let monsterFilterSettings={alignment:'all',journey:'all',bossOnly:false,dungeonOnly:false};
 let savedMaps=[],isGridVisible=true,currentMapSubtab='maps',currentActiveTab='hud';
-const dungeonState={active:false,radius:18,revealedPoints:[],encounters:[],notes:'',startedAt:null,lockPlayerFog:true};
+const dungeonState={active:false,radius:18,revealedPoints:[],encounters:[],notes:'',startedAt:null,lockPlayerFog:true,fogResetAt:0};
 let dungeonPendingMode=null,dungeonSelectedType=null,dungeonNotesDebounceTimer=null;
 let dungeonLocalToken={x:.5,y:.5};
 let masterOnly3D=true;
@@ -11839,7 +11839,53 @@ if(travel3DState.dungeonMapId)dungeonLoadFromMap(travel3DState.dungeonMapId); du
 setTimeout(()=>{setupFogCanvas();redrawFog();renderMapTokens();},100);
 triggerProphecyFlash('🏰 DUNGEON ATTIVO — Nebbia bloccata ai giocatori','fa-dungeon');if(mpIsHost()&&mpIsConnected()&&travel3DState.dungeonMapId){const dm=savedMaps.find(m=>String(m.id)===String(travel3DState.dungeonMapId));if(dm){mpSendMapToRoom(dm,function(){if(dm.dungeonCompletedAt){mpBroadcastToRoom({type:'dungeonRevealAll'});}},{force:true,replaceSameSlot:true});}}}else{dungeonSaveToActiveMap(true);dungeonState.active=false;triggerProphecyFlash('🚪 MODALITÀ DUNGEON DISATTIVATA','fa-door-open',2000);}saveDungeonState();updateDungeonUI();renderMapTokens();if(typeof mpNotifyStateChange==='function')mpNotifyStateChange();}
 function updateDungeonRadius(v){if(mpIsConnected()&&!mpIsHost())return;dungeonState.radius=parseInt(v)||18;const radV=document.getElementById('dungeonRadiusVal');if(radV)radV.innerText=dungeonState.radius+'%';saveDungeonState();if(typeof mpNotifyStateChange==='function')mpNotifyStateChange();}
-function revealAtPoint(x,y){const r=dungeonState.radius/100;dungeonState.revealedPoints.push({x,y,r});redrawFog();saveDungeonState(true);/* FIX: la nebbia è locale, non si sincronizza */}
+function mpNormalizeFogPoint(x,y,r){
+  const nx=Math.max(0,Math.min(1,Math.round((Number(x)||0)*10000)/10000));
+  const ny=Math.max(0,Math.min(1,Math.round((Number(y)||0)*10000)/10000));
+  const rawR=Number(r);
+  const nr=Math.max(0.02,Math.min(2,Math.round((isNaN(rawR)?(dungeonState.radius/100):rawR)*10000)/10000));
+  return {x:nx,y:ny,r:nr};
+}
+function mpMergeFogPoint(pt){
+  if(!Array.isArray(dungeonState.revealedPoints))dungeonState.revealedPoints=[];
+  if(pt.r>=1.5){
+    const alreadyFull=dungeonState.revealedPoints.some(p=>p&&(p.r||0)>=1.5);
+    if(alreadyFull)return false;
+    dungeonState.revealedPoints=[{x:0.5,y:0.5,r:2}];
+    return true;
+  }
+  const dup=dungeonState.revealedPoints.some(p=>{
+    if(!p)return false;
+    if((p.r||0)>=1.5)return true;
+    const dx=(p.x||0)-pt.x;
+    const dy=(p.y||0)-pt.y;
+    const dr=Math.abs((p.r||0)-pt.r);
+    return (dx*dx+dy*dy)<0.000064 && dr<0.006;
+  });
+  if(dup)return false;
+  dungeonState.revealedPoints.push(pt);
+  if(dungeonState.revealedPoints.length>450){
+    dungeonState.revealedPoints=dungeonState.revealedPoints.slice(-450);
+  }
+  return true;
+}
+function revealAtPoint(x,y,fromRemote,customR){
+  const pt=mpNormalizeFogPoint(x,y,customR!=null?customR:(dungeonState.radius/100));
+  const added=mpMergeFogPoint(pt);
+  if(!added)return false;
+  redrawFog();
+  const cntP=document.getElementById('dungeonPointsCount');
+  if(cntP)cntP.innerText=dungeonState.revealedPoints.length;
+  saveDungeonState(true);
+  if(!fromRemote && typeof mpIsConnected==='function' && mpIsConnected()){
+    if(mpIsHost() || !dungeonState.lockPlayerFog){
+      const curMapId=travel3DState.dungeonMapId || (typeof mpShared!=='undefined'&&mpShared.dungeonMap&&mpShared.dungeonMap.id) || null;
+      mpBroadcastToRoom({type:'dungeonRevealPoint',mapId:curMapId?String(curMapId):null,point:pt});
+      if(mpIsHost())mpScheduleHostBroadcast(450);
+    }
+  }
+  return true;
+}
 function revealAllDungeon(){
   if(mpIsConnected()&&!mpIsHost()){alert('Solo il Master può rivelare tutta la mappa.');return;}
   if(!confirm("Rivelare TUTTA la mappa?"))return;
@@ -11954,6 +12000,7 @@ function resetDungeonFog(){
   if(!confirm("Reset nebbia? La mappa tornerà nascosta e non sarà più 'completata'."))return;
   
   dungeonState.revealedPoints=[];
+  dungeonState.fogResetAt=Date.now();
   
   let dm=null;
   if(travel3DState.dungeonMapId){
@@ -11977,7 +12024,7 @@ function resetDungeonFog(){
   saveDungeonState();
   if(mpIsHost()&&mpIsConnected()){
     const mapIdToSend=dm?String(dm.id):(travel3DState.dungeonMapId?String(travel3DState.dungeonMapId):null);
-    mpBroadcastToRoom({type:'dungeonReset',mapId:mapIdToSend});
+    mpBroadcastToRoom({type:'dungeonReset',mapId:mapIdToSend,fogResetAt:dungeonState.fogResetAt});
     mpHostBroadcast();
   }
   triggerProphecyFlash('🌫️ NEBBIA RESETTATA','fa-rotate-left',2000);
@@ -12161,7 +12208,8 @@ document.addEventListener('click',function(e){
       mpPlayers[mpMyId].tokenX=x;mpPlayers[mpMyId].tokenY=y;mpPlayers[mpMyId]._lastTokenTs=__tokTs;
       dungeonLocalToken.x=x;dungeonLocalToken.y=y;
       safeSetItem('morkborg_local_token',JSON.stringify(dungeonLocalToken));
-      if(mpIsHost()){mpHostBroadcast();}else{mpBroadcastToRoom({type:'tokenMove',id:mpMyId,x,y,ts:__tokTs});}
+      mpBroadcastToRoom({type:'tokenMove',id:mpMyId,x:+x.toFixed(4),y:+y.toFixed(4),ts:__tokTs});
+      if(mpIsHost())mpScheduleHostBroadcast(1500);
     }else{
       dungeonLocalToken.x=x;dungeonLocalToken.y=y;
       safeSetItem('morkborg_local_token',JSON.stringify(dungeonLocalToken));
@@ -12339,8 +12387,17 @@ function downloadExportCode(){
 
 /* MULTIPLAYER */
 const MP_COLORS=['#FFE600','#FF0055','#22c55e','#3b82f6','#a855f7','#f97316','#06b6d4','#f43f5e','#84cc16','#ec4899','#14b8a6','#38bdf8','#facc15','#c084fc','#fb7185','#4ade80'];
-const MP_DEFAULT_WS_URLS=['wss://morkborg-relay.onrender.com','wss://cloud.achex.ca','wss://ws.achex.ca'];
+const MP_DEFAULT_WS_URLS=['wss://morkborg-relay.onrender.com'];
 let MP_WS_URLS=[...MP_DEFAULT_WS_URLS];
+let __mpLastRelayWakeAt=0;
+function mpWakeDedicatedRelay(force){
+  const now=Date.now();
+  if(!force && now-__mpLastRelayWakeAt<8000)return;
+  const custom=safeGetItem('morkborg_custom_relay');
+  if(custom&&custom.trim())return;
+  __mpLastRelayWakeAt=now;
+  try{fetch('https://morkborg-relay.onrender.com/?wake='+now,{mode:'no-cors',cache:'no-store'}).catch(()=>{});}catch(e){}
+}
 
 function mpGetActiveWsUrls(){
   const custom = safeGetItem('morkborg_custom_relay');
@@ -12411,6 +12468,9 @@ let __mpTxSeq=0;
 let __mpNackPending={};
 let __mpNackResendTimers={};
 let __mpReqThrottle={};
+let __mpGlobalMapLastTxAt={};
+let __mpClientInitialMapReqTimer=null;
+let __mpClientNackDelayTimers={};
 let __mpMapWatchdog=null;
 let __mpMapSyncHideTimer=null;
 let __mpLastMapReqById={};
@@ -12450,6 +12510,10 @@ function mpClearMapRuntimeState(){
   __mpIgnoredMapTx={};
   __mpLastMapReqById={};
   __mpForceAcceptMapIds={};
+  __mpGlobalMapLastTxAt={};
+  if(__mpClientInitialMapReqTimer){clearTimeout(__mpClientInitialMapReqTimer);__mpClientInitialMapReqTimer=null;}
+  Object.keys(__mpClientNackDelayTimers).forEach(k=>clearTimeout(__mpClientNackDelayTimers[k]));
+  __mpClientNackDelayTimers={};
   Object.keys(__mpPendingMapReqs).forEach(mpClearPendingReq);
   __mpPendingMapReqs={};
   __mpMapSendQueue=[];
@@ -12465,13 +12529,23 @@ function mpClearMapRuntimeState(){
   const box=document.getElementById('mpMapSyncStatus');
   if(box)box.classList.add('hidden');
 }
-function mpScheduleHostBroadcast(delay){
+let __mpHostBroadcastDueAt=0;
+let __mpPendingForceJourneys=false;
+function mpScheduleHostBroadcast(delay,opts){
   if(!mpIsHost()||!mpAuthOk)return;
+  if(opts&&opts.forceJourneys)__mpPendingForceJourneys=true;
+  const ms=(typeof delay==='number'&&delay>=0)?delay:80;
+  const targetAt=Date.now()+ms;
+  if(mpHostBroadcastDebounce && __mpHostBroadcastDueAt>0 && __mpHostBroadcastDueAt<=targetAt)return;
   if(mpHostBroadcastDebounce)clearTimeout(mpHostBroadcastDebounce);
+  __mpHostBroadcastDueAt=targetAt;
   mpHostBroadcastDebounce=setTimeout(()=>{
     mpHostBroadcastDebounce=null;
-    mpHostBroadcast();
-  },delay||60);
+    __mpHostBroadcastDueAt=0;
+    const fj=__mpPendingForceJourneys;
+    __mpPendingForceJourneys=false;
+    mpHostBroadcast(fj?{forceJourneys:true}:undefined);
+  },ms);
 }
 let mpClientTravelLockUntil=0,mpClientNotesLockUntil=0;
 let __lastAnimatedPhaseKey=null;
@@ -12479,7 +12553,7 @@ let __lastClientTravelPhase=null;
 function openRoomModal(){
   document.getElementById('roomModal').classList.remove('hidden');
   mpUpdateRoomUI();
-  try{if(!mpIsConnected())fetch('https://morkborg-relay.onrender.com',{mode:'no-cors'}).catch(()=>{});}catch(e){}
+  if(!mpIsConnected())mpWakeDedicatedRelay(true);
   const h=document.getElementById('roomHostNameInput'),j=document.getElementById('roomJoinNameInput');
   if(h&&!h.value)h.value=state.name||'Master';
   if(j&&!j.value)j.value=state.name||'Player';
@@ -12548,6 +12622,7 @@ function mpUpdateRoomUI(){const s=document.getElementById('roomSetupPanel'),c=do
 function mpRenderPlayersList(){const l=document.getElementById('roomPlayersList');if(!l)return;const ids=Object.keys(mpPlayers);if(ids.length===0){l.innerHTML='<div class="text-gray-600 italic p-2">Nessun giocatore</div>';return;}const amHost=mpIsHost();l.innerHTML=ids.map(pid=>{const p=mpPlayers[pid],isMe=pid===mpMyId;const passBtn=(amHost&&!isMe)?`<button data-pid="${escapeHtmlNotes(pid)}" onclick="mpTransferHost(this.dataset.pid)" class="px-2 py-1 bg-mbYellow text-black font-bold text-[10px] hover:bg-white uppercase shrink-0" title="Passa il ruolo di Master a questo giocatore">👑 PASSA MASTER</button>`:'';return `<div class="p-2 bg-black border ${p.isHost?'border-mbYellow':'border-gray-700'} flex items-center gap-2"><span class="w-3 h-3 rounded-full shrink-0" style="background:${sanitizeCssColor(p.color,'#FFE600')}"></span><div class="min-w-0 flex-1"><div class="text-white font-bold truncate">${escapeHtmlNotes(p.name)}${isMe?' (tu)':''}${p.isHost?' 👑':''}</div><div class="text-gray-400 text-[10px] truncate">${escapeHtmlNotes(p.charName||'—')} · HP ${p.hp}/${p.maxHp}</div></div>${passBtn}</div>`;}).join('');if(typeof syncRoadPartyWithRoster==='function')syncRoadPartyWithRoster();}
 function mpApplyRoleTransition(newRole,activeHostId,flashMsg){
   if(mpHostBroadcastDebounce){clearTimeout(mpHostBroadcastDebounce);mpHostBroadcastDebounce=null;}
+  __mpHostBroadcastDueAt=0;__mpPendingForceJourneys=false;
   mpClearMapRuntimeState();
   dungeonPendingMode=null;
   mpRole=newRole;
@@ -12615,7 +12690,8 @@ function mpWsSend(o){
     return true;
   }catch(e){return false;}
 }
-function mpBroadcastToRoom(payload){if(!mpRoomCode||!mpAuthOk)return;payload._sender=mpMyId;mpWsSend({to:mpRoomChannel(mpRoomCode),mb:JSON.stringify(payload)});}
+let __mpLastRoomBroadcastAt=0;
+function mpBroadcastToRoom(payload){if(!mpRoomCode||!mpAuthOk)return;__mpLastRoomBroadcastAt=Date.now();payload._sender=mpMyId;mpWsSend({to:mpRoomChannel(mpRoomCode),mb:JSON.stringify(payload)});}
 /* ===== HEARTBEAT & DEAD-SOCKET MONITOR ===== */
 let mpHeartbeatTimer=null;
 let __mpLastBroadcastJourneysHash=null;
@@ -12623,11 +12699,13 @@ function startHeartbeat(){
   if(mpHeartbeatTimer)clearInterval(mpHeartbeatTimer);
   mpLastPongAt=Date.now();
   let lastBeatAt=Date.now();
+  let tickCount=0;
   mpHeartbeatTimer=setInterval(function(){
     if(!mpWs||mpWs.readyState!==1||!mpRoomCode||!mpAuthOk)return;
     const now=Date.now();
-    if(now-lastBeatAt>25000){mpLastPongAt=now;}
+    if(now-lastBeatAt>28000){mpLastPongAt=now;}
     lastBeatAt=now;
+    tickCount++;
     try{mpWsSend({pingServer:now});}catch(e){}
     const otherIds=Object.keys(mpPlayers).filter(pid=>pid!==mpMyId);
     if(otherIds.length===0){
@@ -12651,9 +12729,15 @@ function startHeartbeat(){
       setTimeout(()=>{if(mpRole)mpTryAutoReconnect();},400);
       return;
     }
-    mpLastPingTs=now;
-    mpBroadcastToRoom({type:'ping',ts:now});
-  },10000);
+    if(mpWs.__hasServerPing){
+      if(mpIsHost()&&(now-__mpLastRoomBroadcastAt)>35000){
+        mpBroadcastToRoom({type:'keepalive',ts:now});
+      }
+    }else if(tickCount%2===0){
+      mpLastPingTs=now;
+      mpBroadcastToRoom({type:'ping',ts:now});
+    }
+  },12000);
 }
 function stopHeartbeat(){
   if(mpHeartbeatTimer){clearInterval(mpHeartbeatTimer);mpHeartbeatTimer=null;}
@@ -12668,29 +12752,76 @@ function mpConnectWs(onReady,opts){
   __mpConnecting=true;
   __mpConnectStartedAt=Date.now();
   const activeUrls=mpGetActiveWsUrls();
+  const attemptList=[];
+  activeUrls.forEach(u=>{
+    const isRender=u.indexOf('onrender.com')>=0;
+    const maxA=isRender?5:2;
+    for(let k=1;k<=maxA;k++){
+      attemptList.push({url:u,attempt:k,maxAttempts:maxA,timeoutMs:isRender?15000:6000,isRender:isRender});
+    }
+  });
   let i=0;
   function tc(){
     if(connSeq!==__mpCurrentWsSeq)return;
-    if(i>=activeUrls.length){
+    if(i>=attemptList.length){
       __mpConnecting=false;
       if(!silent){mpRole=null;mpRoomCode=null;mpHostId=null;mpClearSession();mpUpdateRoomUI();}
       mpSetStatus('Relay non raggiungibile.');
       updateLatencyUI();
-      if(!silent)alert('Relay non raggiungibile.');
+      if(!silent)alert('Relay non raggiungibile. Riprova tra qualche secondo.');
       return;
     }
-    const url=activeUrls[i++];
-    mpSetStatus('Connessione ('+(url.indexOf('192.')>=0||url.indexOf('localhost')>=0?'locale':'cloud')+')...');
+    const att=attemptList[i++];
+    const url=att.url;
+    const isLocal=(url.indexOf('192.')>=0||url.indexOf('localhost')>=0);
+    const attemptStartedAt=Date.now();
+    if(att.isRender){
+      mpWakeDedicatedRelay(att.attempt>1);
+      if(att.attempt===1){
+        mpSetStatus('Connessione ('+(isLocal?'locale':'server dedicato')+')...');
+      }else{
+        mpSetStatus('⏳ Server Render in avvio... tentativo '+att.attempt+'/'+att.maxAttempts+' (attendi)');
+      }
+    }else{
+      mpSetStatus('Connessione ('+(isLocal?'locale':'relay')+')...');
+    }
     try{if(mpWs){mpWs.onclose=null;mpWs.onerror=null;mpWs.onmessage=null;mpWs.close();}}catch(e){}
-    let ws;try{ws=new WebSocket(url);}catch(e){tc();return;}
+    let ws;try{ws=new WebSocket(url);}catch(e){
+      if(att.attempt<att.maxAttempts){
+        setTimeout(()=>{if(connSeq===__mpCurrentWsSeq)tc();},1500);
+      }else{
+        tc();
+      }
+      return;
+    }
     mpWs=ws;
-    let opened=false,adv=false;
+    let opened=false,adv=false,warmHintTimer=null;
+    if(att.isRender && att.attempt===1){
+      warmHintTimer=setTimeout(()=>{
+        if(connSeq===__mpCurrentWsSeq && mpWs===ws && !opened && !adv){
+          mpSetStatus('⏳ Risveglio server Render (30-50s se era in standby)...');
+        }
+      },4000);
+    }
+    const scheduleNext=()=>{
+      if(connSeq!==__mpCurrentWsSeq)return;
+      if(att.isRender && att.attempt<att.maxAttempts){
+        const waitMs=Math.max(1500,3500-(Date.now()-attemptStartedAt));
+        setTimeout(()=>{if(connSeq===__mpCurrentWsSeq)tc();},waitMs);
+      }else if(att.attempt<att.maxAttempts){
+        setTimeout(()=>{if(connSeq===__mpCurrentWsSeq)tc();},1200);
+      }else{
+        tc();
+      }
+    };
     const t=setTimeout(()=>{
+      if(warmHintTimer){clearTimeout(warmHintTimer);warmHintTimer=null;}
       if(connSeq!==__mpCurrentWsSeq||mpWs!==ws)return;
-      if(!opened&&!adv){adv=true;try{ws.close();}catch(e){}tc();}
-    },url.indexOf('onrender.com')>=0?12000:3800);
+      if(!opened&&!adv){adv=true;try{ws.close();}catch(e){}scheduleNext();}
+    },att.timeoutMs);
     ws.onopen=()=>{
       clearTimeout(t);
+      if(warmHintTimer){clearTimeout(warmHintTimer);warmHintTimer=null;}
       if(connSeq!==__mpCurrentWsSeq||mpWs!==ws){try{ws.close();}catch(e){}return;}
       opened=true;
       __mpConnecting=false;
@@ -12702,9 +12833,10 @@ function mpConnectWs(onReady,opts){
     ws.onerror=()=>{};
     ws.onclose=()=>{
       clearTimeout(t);
+      if(warmHintTimer){clearTimeout(warmHintTimer);warmHintTimer=null;}
       if(connSeq!==__mpCurrentWsSeq||mpWs!==ws)return;
       if(__mpAuthFallbackTimer){clearTimeout(__mpAuthFallbackTimer);__mpAuthFallbackTimer=null;}
-      if(!opened&&!adv){adv=true;tc();return;}
+      if(!opened&&!adv){adv=true;scheduleNext();return;}
       __mpConnecting=false;
       if(mpRole){
         mpConsecutiveFailures++;
@@ -12750,7 +12882,7 @@ function mpCompleteAuthSetup(ws,connSeq,isReconnect){
       if(mpAuthOk&&!mpIsHost()&&!__mpGotSyncThisConn){
         mpBroadcastToRoom({type:'mapRequest'});
       }
-    },450);
+    },450+Math.floor(Math.random()*950));
     triggerProphecyFlash((isReconnect?'🔄 Riconnesso: ':'🎲 STANZA ')+mpRoomCode,'fa-users',2000);
   }
 }
@@ -12784,6 +12916,7 @@ if(data.auth){
   let payload=null;if(typeof data.mb==='string'){try{payload=JSON.parse(data.mb);}catch(e){return;}}else if(data.mb&&typeof data.mb==='object')payload=data.mb;else if(data.msg&&typeof data.msg==='object')payload=data.msg;
   if(!payload||!payload.type||payload._sender===mpMyId)return;
   mpLastPongAt=Date.now();
+  if(payload.type==='keepalive')return;
   if(payload.type==='pong'){
     if(payload.pingTs && (!payload._to || payload._to===mpMyId) && !(ws&&ws.__hasServerPing)){
       mpCurrentLatency=Math.max(1,Date.now()-payload.pingTs);
@@ -12797,7 +12930,7 @@ if(data.auth){
     if(!mpPlayers[p.id]){const u=Object.values(mpPlayers).map(x=>x.color);p.color=p.color||MP_COLORS.find(c=>!u.includes(c))||MP_COLORS[Object.keys(mpPlayers).length%MP_COLORS.length];}
     mpPlayers[p.id]=Object.assign({},mpPlayers[p.id]||{},p);
     mpUpdateRoomUI();renderMapTokens();
-    if(mpIsHost()){mpHostBroadcast({forceJourneys:true});}
+    if(mpIsHost()){mpScheduleHostBroadcast(120,{forceJourneys:true});}
     return;
   }
   if(payload.type==='transferHost'&&payload.toId){
@@ -12849,8 +12982,16 @@ if(data.auth){
       myServerSide.tokenX=(myLocal.tokenX!=null)?myLocal.tokenX:.5;
       myServerSide.tokenY=(myLocal.tokenY!=null)?myLocal.tokenY:.5;
       myServerSide._lastTokenTs=myLocal._lastTokenTs||myServerSide._lastTokenTs;
-      if(window.__lastClientCharEditAt&&(Date.now()-window.__lastClientCharEditAt)<4000){
-        myServerSide.hp=state.hp;myServerSide.maxHp=state.maxHp;myServerSide.charName=state.name||'???';
+    }
+    if(!mpIsHost()&&myServerSide){
+      const authName=state.name||'???';
+      const mismatch=(myServerSide.hp!==state.hp||myServerSide.maxHp!==state.maxHp||myServerSide.charName!==authName);
+      myServerSide.hp=state.hp;
+      myServerSide.maxHp=state.maxHp;
+      myServerSide.charName=authName;
+      if(mismatch&&(!window.__mpLastSelfRepairPushAt||Date.now()-window.__mpLastSelfRepairPushAt>4500)){
+        window.__mpLastSelfRepairPushAt=Date.now();
+        setTimeout(()=>{if(mpIsConnected()&&!mpIsHost()){const sn=mpBuildPlayerSnapshot({isHost:false});mpPlayers[mpMyId]=Object.assign({},mpPlayers[mpMyId]||{},sn,{isHost:false});mpBroadcastToRoom({type:'playerUpdate',player:mpPlayers[mpMyId]});}},400+Math.floor(Math.random()*500));
       }
     }
   }
@@ -12868,7 +13009,7 @@ if(data.auth){
     mpBroadcastToRoom({type:'hello',player:snap});
     return;
   }
-  if(payload.type==='playerUpdate'&&payload.player){const p=payload.player;if(p.id){if(mpIsHost()&&p.id!==mpMyId)p.isHost=false;mpPlayers[p.id]=Object.assign({},mpPlayers[p.id]||{},p);mpUpdateRoomUI();renderMapTokens();if(mpIsHost())mpScheduleHostBroadcast(60);}return;}
+  if(payload.type==='playerUpdate'&&payload.player){const p=payload.player;if(p.id){if(mpIsHost()&&p.id!==mpMyId)p.isHost=false;mpPlayers[p.id]=Object.assign({},mpPlayers[p.id]||{},p);mpUpdateRoomUI();renderMapTokens();if(mpIsHost())mpScheduleHostBroadcast(1500);}return;}
 if(payload.type==='dungeonRevealAll'){
   if(!mpIsAuthorizedHostSender(payload))return;
   /* FIX: il master ha rivelato tutto → dungeon completato e sbloccato per tutti */
@@ -12902,6 +13043,7 @@ if(payload.type==='dungeonReset'){
   /* FIX: il master ha resettato la nebbia → azzera anche sul client */
   const targetId = payload.mapId || travel3DState.dungeonMapId || (typeof mpShared!=='undefined'&&mpShared.dungeonMap&&mpShared.dungeonMap.id);
   dungeonState.revealedPoints=[];
+  dungeonState.fogResetAt=Number(payload.fogResetAt)||Date.now();
   if(targetId){
     const dm=savedMaps.find(m=>String(m.id)===String(targetId));
     if(dm){
@@ -12922,6 +13064,15 @@ if(payload.type==='dungeonReset'){
   triggerProphecyFlash('🌫️ NEBBIA RESETTATA DAL MASTER','fa-rotate-left',2000);
   return;
 }
+if(payload.type==='dungeonRevealPoint'&&payload.point){
+  const fromHost=mpIsAuthorizedHostSender(payload);
+  if(!fromHost && dungeonState.lockPlayerFog)return;
+  const curId=travel3DState.dungeonMapId || (typeof mpShared!=='undefined'&&mpShared.dungeonMap&&mpShared.dungeonMap.id);
+  if(payload.mapId && curId && String(payload.mapId)!==String(curId))return;
+  revealAtPoint(payload.point.x,payload.point.y,true,payload.point.r);
+  if(mpIsHost())mpScheduleHostBroadcast(500);
+  return;
+}
 if(payload.type==='dungeonEncounter'&&payload.encounter){const e=payload.encounter;if(!dungeonState.encounters.some(x=>String(x.id)===String(e.id))){dungeonState.encounters.push(e);saveDungeonState();renderDungeonEncountersList();renderMapTokens();triggerProphecyFlash('📝 NUOVO INCONTRO: '+(e.author||'?'),'fa-pen',1500);if(mpIsHost())mpHostBroadcast();}return;}
 if(payload.type==='dungeonEncounterUpdate'&&payload.encounter){
   const inc=payload.encounter;
@@ -12938,7 +13089,7 @@ if(payload.type==='tokenMove'&&payload.id&&payload.x!=null){
       mpPlayers[payload.id].tokenX=payload.x;
       mpPlayers[payload.id].tokenY=payload.y;
       renderMapTokens();
-      if(mpIsHost())mpScheduleHostBroadcast(50);
+      if(mpIsHost())mpScheduleHostBroadcast(1500);
     }
   }
   return;
@@ -13007,7 +13158,7 @@ if(payload.type==='clientScenicCombatReq'){
   return;
 }
 if(payload.type==='ping'){
-  if(payload.ts && payload._sender){
+  if(payload.ts && payload._sender && !(ws&&ws.__hasServerPing)){
     const isFromHost = payload._sender.indexOf('host-')===0 || (mpHostId && payload._sender===String(mpHostId));
     if(mpIsHost() || isFromHost || (payload.replyTo && payload.replyTo===mpMyId)){
       mpWsSend({to:mpRoomChannel(mpRoomCode),mb:JSON.stringify({type:'pong',pingTs:payload.ts,_to:payload._sender,_sender:mpMyId})});
@@ -13114,7 +13265,19 @@ if(payload.type==='ping'){
       if(now-(b.lastNackAt||0)>1800&&(b.nackTries||0)<4){
         b.lastNackAt=now;b.lastRxAt=now;b.nackTries=(b.nackTries||0)+1;
         mpSetMapSyncBanner(`🔄 Recupero ${miss.length} pezzi mancanti (${b.nackTries}/4)...`,{tone:'warn'});
-        mpBroadcastToRoom({type:'mapNack',mapId:mid,txId:b.txId,missing:miss.slice(0,45)});
+        if(__mpClientNackDelayTimers[mid])clearTimeout(__mpClientNackDelayTimers[mid]);
+        const expectedTx=b.txId;
+        __mpClientNackDelayTimers[mid]=setTimeout(()=>{
+          delete __mpClientNackDelayTimers[mid];
+          if(!mpAuthOk||mpIsHost())return;
+          const curB=mpMapChunks[mid];
+          if(!curB||curB.txId!==expectedTx)return;
+          const curMiss=[];
+          const curTot=curB.total||curB.parts.length||1;
+          for(let j=0;j<curTot;j++){if(typeof curB.parts[j]!=='string')curMiss.push(j);}
+          if(curMiss.length===0){mpFinalizeMapChunks(mid,curB);return;}
+          mpBroadcastToRoom({type:'mapNack',mapId:mid,txId:curB.txId,missing:curMiss.slice(0,45)});
+        },80+Math.floor(Math.random()*550));
       }
       mpStartMapWatchdog();
       return;
@@ -13164,6 +13327,10 @@ if(payload.type==='ping'){
       (function resend(){
         if(!mpAuthOk||!mpIsHost()){delete __mpNackResendTimers[mid];return;}
         if(__mpActiveTx&&__mpActiveTx.mapId===mid){delete __mpNackResendTimers[mid];return;}
+        if(mpWs&&mpWs.bufferedAmount>65536){
+          __mpNackResendTimers[mid]=setTimeout(resend,65);
+          return;
+        }
         if(k>=indices.length){
           __mpNackResendTimers[mid]=setTimeout(()=>{
             delete __mpNackResendTimers[mid];
@@ -13215,9 +13382,15 @@ if(payload.type==='ping'){
     }
     const now=Date.now();
     toSend.forEach(m=>{
-      const tKey=sender+'|'+m.id;
-      if(!payload.force&&__mpReqThrottle[tKey]&&now-__mpReqThrottle[tKey]<2500)return;
+      const midStr=String(m.id);
+      if((__mpActiveTx&&String(__mpActiveTx.mapId)===midStr)||__mpMapSendQueue.some(q=>String(q.id)===midStr))return;
+      const lastGlobal=__mpGlobalMapLastTxAt[midStr]||0;
+      const minGlobalGap=payload.force?2500:5500;
+      if(now-lastGlobal<minGlobalGap)return;
+      const tKey=sender+'|'+midStr;
+      if(!payload.force&&__mpReqThrottle[tKey]&&now-__mpReqThrottle[tKey]<4500)return;
       __mpReqThrottle[tKey]=now;
+      __mpGlobalMapLastTxAt[midStr]=now;
       mpSendMapToRoom(m,null,{force:false});
     });
     return;
@@ -13250,7 +13423,7 @@ function mpScheduleClientMapRetry(mapIds){
           mpSetMapSyncBanner('⚠️ Mappa non ricevuta: premi 🔄 RICHIEDI',{tone:'warn'});
           mpClearPendingReq(mid);
         }
-      },4500);
+      },4500+Math.floor(Math.random()*2200));
     };
     arm();
   });
@@ -13296,7 +13469,16 @@ function mpApplySharedState(shared){
     });
     if(missingIds.length>0){
       mpSetMapSyncBanner('📡 Richiesta mappa al Master...',{tone:'info'});
-      mpBroadcastToRoom({type:'mapRequest',mapIds:missingIds});
+      if(__mpClientInitialMapReqTimer)clearTimeout(__mpClientInitialMapReqTimer);
+      const reqList=missingIds.slice();
+      __mpClientInitialMapReqTimer=setTimeout(()=>{
+        __mpClientInitialMapReqTimer=null;
+        if(!mpAuthOk||mpIsHost())return;
+        const stillMissing=reqList.filter(id=>!mpClientHasMap(id)&&!(mpMapChunks&&mpMapChunks[id]));
+        if(stillMissing.length>0){
+          mpBroadcastToRoom({type:'mapRequest',mapIds:stillMissing});
+        }
+      },80+Math.floor(Math.random()*750));
       mpScheduleClientMapRetry(missingIds);
     }
   }
@@ -13311,6 +13493,31 @@ function mpApplySharedState(shared){
     dungeonState.lockPlayerFog=!!(shared.dungeon&&shared.dungeon.lockPlayerFog);
     if(!wasActive&&dungeonState.active&&travel3DState.dungeonMapId){
       dungeonLoadFromMap(travel3DState.dungeonMapId);
+    }
+
+    const incomingResetAt=Number(shared.dungeon.fogResetAt)||0;
+    const resetOccurred=incomingResetAt>(dungeonState.fogResetAt||0);
+    if(incomingResetAt)dungeonState.fogResetAt=incomingResetAt;
+
+    if(Array.isArray(shared.dungeon.revealedPoints)){
+      const incomingFog=shared.dungeon.revealedPoints.slice(-450).map(p=>mpNormalizeFogPoint(p.x,p.y,p.r));
+      const hasFull=incomingFog.some(p=>p.r>=1.5);
+      if(dungeonState.lockPlayerFog||resetOccurred||hasFull){
+        dungeonState.revealedPoints=incomingFog;
+      }else{
+        const existingLocal=(dungeonState.revealedPoints||[]).filter(p=>p&&(p.r||0)<1.5);
+        dungeonState.revealedPoints=incomingFog;
+        existingLocal.forEach(lp=>mpMergeFogPoint(mpNormalizeFogPoint(lp.x,lp.y,lp.r)));
+      }
+      const activeDunId=travel3DState.dungeonMapId||(shared.dungeonMap&&shared.dungeonMap.id);
+      if(activeDunId){
+        const dm=savedMaps.find(x=>String(x.id)===String(activeDunId));
+        if(dm){
+          if(!dm.dungeonData)dm.dungeonData={revealedPoints:[],encounters:[],notes:'',startedAt:null};
+          dm.dungeonData.revealedPoints=dungeonState.revealedPoints.slice();
+          dungeonSaveToActiveMap(false);
+        }
+      }
     }
 
     /* REPLACE completo incontri, preservando solo i pending locali */
@@ -13338,7 +13545,7 @@ function mpApplySharedState(shared){
     renderMapTokens();
     renderDungeonEncountersList();
 
-    if(currentMapSubtab==='dungeon'){
+    if(dungeonState.active){
       requestAnimationFrame(()=>{redrawFog();renderMapTokens();});
     }
   }
@@ -13658,7 +13865,7 @@ function mpRefreshHostSharedMaps(){
   else if(travelM)mpShared.map=travelM;
   else mpShared.map=null;
 }
-function mpHostBroadcast(opts){if(!mpIsHost()||!mpAuthOk)return;if(mpPlayers[mpMyId])Object.assign(mpPlayers[mpMyId],mpBuildPlayerSnapshot({isHost:true}));mpShared.weather=state.currentWeather||'sereno';mpShared.darknessActive=!!state.darknessActive;mpRefreshHostSharedMaps();const activeDunM=travel3DState.dungeonMapId?savedMaps.find(m=>String(m.id)===String(travel3DState.dungeonMapId)):(mpShared.dungeonMap?savedMaps.find(m=>String(m.id)===String(mpShared.dungeonMap.id)):null);const dunDoneAt=activeDunM&&activeDunM.dungeonCompletedAt?activeDunM.dungeonCompletedAt:null;const activeEncounterMonster=(function(){const m=getActiveScenicEncounterMonster();if(!m)return null;return{id:m.id,name:m.name,type:m.type||'monster',hp:m.hp,maxHp:m.maxHp,hpKnown:!!m.hpKnown,damageTaken:m.damageTaken||0,defeated:!!m.defeated,archetype:m.archetype||'goblin',weapon:m.weapon||'Attacco (d6)',armor:m.armor||'-d4',desc:m.desc||'',isBoss:!!m.isBoss,ephemeral:!!m.ephemeral};})();try{mpShared.travel={id:travel3DState.id,name:travel3DState.name||(travel3DState.origin+' ➔ '+travel3DState.destination),origin:travel3DState.origin,destination:travel3DState.destination,currentDay:travel3DState.currentDay,currentPhase:travel3DState.currentPhase,totalDays:travel3DState.totalDays,customPoints:Array.isArray(travel3DState.customPoints)?travel3DState.customPoints:[],linkedMapId:travel3DState.linkedMapId||'none',dungeonMapId:travel3DState.dungeonMapId||null,events:Array.isArray(travel3DState.events)?travel3DState.events:[],dungeonCompletedAt:dunDoneAt,viewMode:travel3DViewSubmode||travel3DState.viewMode||'route',biome:travel3DState.biome||'sarkash',village:travel3DState.village||'galgenbeck',campActive:!!travel3DState.campActive,campFireLit:!!travel3DState.campFireLit,campSleeping:!!travel3DState.campSleeping,activeEncounterMonsterId:travel3DState.activeEncounterMonsterId||null,activeEncounterMonster:activeEncounterMonster,activeRoadEncounter:travel3DState.activeRoadEncounter||null,isRoadWalking:(travel3DState.isRoadWalking!==undefined?!!travel3DState.isRoadWalking:!!isRoadWalking),roadSpeed:(typeof roadSpeed==='number'?roadSpeed:0.04)};}catch(e){}const dungeonOut={active:dungeonState.active,radius:dungeonState.radius,lockPlayerFog:!!dungeonState.lockPlayerFog,dungeonCompletedAt:dunDoneAt,revealedPoints:dunDoneAt?[{x:.5,y:.5,r:2}]:[],encounters:dungeonState.encounters,notes:dungeonState.notes,startedAt:dungeonState.startedAt};const tRef=mpShared.travelMap?mpMakeMapRef(mpShared.travelMap,false):null;let dRef=mpShared.dungeonMap?mpMakeMapRef(mpShared.dungeonMap,true):null;if(dRef&&dunDoneAt){dRef.dungeonCompletedAt=dunDoneAt;}const mapOut=(dungeonState.active&&dRef)?dRef:(tRef||null);const journeysOut=Array.isArray(savedJourneys)?savedJourneys.map(j=>({id:String(j.id),name:j.name||(j.origin+' ➔ '+j.destination),origin:j.origin,destination:j.destination,totalDays:j.totalDays,currentDay:j.currentDay,currentPhase:j.currentPhase,customPoints:Array.isArray(j.customPoints)?j.customPoints:[],events:Array.isArray(j.events)?j.events:[],linkedMapId:j.linkedMapId||'none',dungeonMapId:j.dungeonMapId||null})):[];const __jHash=JSON.stringify(journeysOut);const sendJourneys=!!(opts&&opts.forceJourneys)||(__jHash!==__mpLastBroadcastJourneysHash);if(sendJourneys)__mpLastBroadcastJourneysHash=__jHash;const sharedPayload={weather:mpShared.weather,darknessActive:mpShared.darknessActive,travel:mpShared.travel,map:mapOut,travelMap:tRef,dungeonMap:(dungeonState.active?dRef:null),dungeon:dungeonOut,masterOnly3D:masterOnly3D};if(sendJourneys)sharedPayload.journeys=journeysOut;mpBroadcastToRoom({type:'sync',players:mpPlayers,shared:sharedPayload});mpRenderPlayersList();renderMapTokens();}
+function mpHostBroadcast(opts){if(!mpIsHost()||!mpAuthOk)return;if(mpHostBroadcastDebounce){clearTimeout(mpHostBroadcastDebounce);mpHostBroadcastDebounce=null;__mpHostBroadcastDueAt=0;}const __forceJ=!!((opts&&opts.forceJourneys)||__mpPendingForceJourneys);__mpPendingForceJourneys=false;if(mpPlayers[mpMyId])Object.assign(mpPlayers[mpMyId],mpBuildPlayerSnapshot({isHost:true}));mpShared.weather=state.currentWeather||'sereno';mpShared.darknessActive=!!state.darknessActive;mpRefreshHostSharedMaps();const activeDunM=travel3DState.dungeonMapId?savedMaps.find(m=>String(m.id)===String(travel3DState.dungeonMapId)):(mpShared.dungeonMap?savedMaps.find(m=>String(m.id)===String(mpShared.dungeonMap.id)):null);const dunDoneAt=activeDunM&&activeDunM.dungeonCompletedAt?activeDunM.dungeonCompletedAt:null;const activeEncounterMonster=(function(){const m=getActiveScenicEncounterMonster();if(!m)return null;return{id:m.id,name:m.name,type:m.type||'monster',hp:m.hp,maxHp:m.maxHp,hpKnown:!!m.hpKnown,damageTaken:m.damageTaken||0,defeated:!!m.defeated,archetype:m.archetype||'goblin',weapon:m.weapon||'Attacco (d6)',armor:m.armor||'-d4',desc:m.desc||'',isBoss:!!m.isBoss,ephemeral:!!m.ephemeral};})();try{mpShared.travel={id:travel3DState.id,name:travel3DState.name||(travel3DState.origin+' ➔ '+travel3DState.destination),origin:travel3DState.origin,destination:travel3DState.destination,currentDay:travel3DState.currentDay,currentPhase:travel3DState.currentPhase,totalDays:travel3DState.totalDays,customPoints:Array.isArray(travel3DState.customPoints)?travel3DState.customPoints:[],linkedMapId:travel3DState.linkedMapId||'none',dungeonMapId:travel3DState.dungeonMapId||null,events:Array.isArray(travel3DState.events)?travel3DState.events:[],dungeonCompletedAt:dunDoneAt,viewMode:travel3DViewSubmode||travel3DState.viewMode||'route',biome:travel3DState.biome||'sarkash',village:travel3DState.village||'galgenbeck',campActive:!!travel3DState.campActive,campFireLit:!!travel3DState.campFireLit,campSleeping:!!travel3DState.campSleeping,activeEncounterMonsterId:travel3DState.activeEncounterMonsterId||null,activeEncounterMonster:activeEncounterMonster,activeRoadEncounter:travel3DState.activeRoadEncounter||null,isRoadWalking:(travel3DState.isRoadWalking!==undefined?!!travel3DState.isRoadWalking:!!isRoadWalking),roadSpeed:(typeof roadSpeed==='number'?roadSpeed:0.04)};}catch(e){}const fogPtsOut=dunDoneAt?[{x:0.5,y:0.5,r:2}]:(Array.isArray(dungeonState.revealedPoints)?dungeonState.revealedPoints.slice(-450).map(p=>mpNormalizeFogPoint(p.x,p.y,p.r)):[]);const dungeonOut={active:dungeonState.active,radius:dungeonState.radius,lockPlayerFog:!!dungeonState.lockPlayerFog,dungeonCompletedAt:dunDoneAt,fogResetAt:dungeonState.fogResetAt||0,revealedPoints:fogPtsOut,encounters:dungeonState.encounters,notes:dungeonState.notes,startedAt:dungeonState.startedAt};const tRef=mpShared.travelMap?mpMakeMapRef(mpShared.travelMap,false):null;let dRef=mpShared.dungeonMap?mpMakeMapRef(mpShared.dungeonMap,true):null;if(dRef&&dunDoneAt){dRef.dungeonCompletedAt=dunDoneAt;}const mapOut=(dungeonState.active&&dRef)?dRef:(tRef||null);const journeysOut=Array.isArray(savedJourneys)?savedJourneys.map(j=>({id:String(j.id),name:j.name||(j.origin+' ➔ '+j.destination),origin:j.origin,destination:j.destination,totalDays:j.totalDays,currentDay:j.currentDay,currentPhase:j.currentPhase,customPoints:Array.isArray(j.customPoints)?j.customPoints:[],events:Array.isArray(j.events)?j.events:[],linkedMapId:j.linkedMapId||'none',dungeonMapId:j.dungeonMapId||null})):[];const __jHash=JSON.stringify(journeysOut);const sendJourneys=__forceJ||(__jHash!==__mpLastBroadcastJourneysHash);if(sendJourneys)__mpLastBroadcastJourneysHash=__jHash;const sharedPayload={weather:mpShared.weather,darknessActive:mpShared.darknessActive,travel:mpShared.travel,map:mapOut,travelMap:tRef,dungeonMap:(dungeonState.active?dRef:null),dungeon:dungeonOut,masterOnly3D:masterOnly3D};if(sendJourneys)sharedPayload.journeys=journeysOut;mpBroadcastToRoom({type:'sync',players:mpPlayers,shared:sharedPayload});mpRenderPlayersList();renderMapTokens();}
 function mpCompressMapUrl(dataUrl,maxW,quality,cb){
   if(typeof maxW==='function'){cb=maxW;maxW=900;quality=0.58;}
   try{
@@ -13718,9 +13925,10 @@ function __mpStartMapTx(item){
   const startSend=(compressedUrl)=>{
     if(__mpTxSeq!==mySeq||__mpActiveTx!==txObj||!mpAuthOk||!mpIsHost())return;
     const __isRenderRelay=!!(mpWs&&mpWs.url&&mpWs.url.indexOf('onrender.com')>=0);
-    const CHUNK=__isRenderRelay?28000:12000;
-    const __burstMs=__isRenderRelay?30:45;
-    const __endMs=__isRenderRelay?80:120;
+    const __peerCount=Math.max(1,Object.keys(mpPlayers||{}).length-1);
+    const CHUNK=__isRenderRelay?(__peerCount>=4?16000:22000):12000;
+    const __burstMs=__isRenderRelay?(__peerCount>=4?45:32):45;
+    const __endMs=__isRenderRelay?110:140;
     const total=Math.ceil(compressedUrl.length/CHUNK)||1;
     const txId=uid();
     txObj.txId=txId;
@@ -13732,6 +13940,7 @@ function __mpStartMapTx(item){
     if(isDungeon)mpShared.dungeonMap=sharedObj;else mpShared.travelMap=sharedObj;
     mpShared.map=sharedObj;
 
+    __mpGlobalMapLastTxAt[String(targetId)]=Date.now();
     mpBroadcastToRoom({type:'mapStart',mapId:targetId,txId:txId,name:name,total:total,length:compressedUrl.length,isDungeon:isDungeon,force:!!item.force});
     mpSetMapSyncBanner(`📤 Invio "${name}": 0/${total}`,{tone:'info'});
 
@@ -13739,11 +13948,16 @@ function __mpStartMapTx(item){
     (function burst(){
       if(__mpTxSeq!==mySeq||__mpActiveTx!==txObj||!mpAuthOk||!mpIsHost())return;
       armStallWatch(25000);
+      if(mpWs&&mpWs.bufferedAmount>65536){
+        setTimeout(burst,55);
+        return;
+      }
       if(i>=total){
         setTimeout(()=>{
           if(__mpTxSeq!==mySeq||__mpActiveTx!==txObj)return;
           if(txObj.stallTimer){clearTimeout(txObj.stallTimer);txObj.stallTimer=null;}
           if(mpAuthOk&&mpIsHost()){
+            __mpGlobalMapLastTxAt[String(targetId)]=Date.now();
             mpBroadcastToRoom({type:'mapEnd',mapId:targetId,txId:txId,total:total,name:name,isDungeon:isDungeon,force:!!item.force});
           }
           __mpActiveTx=null;
@@ -13826,7 +14040,7 @@ function mpEnsureClientTravelMapDownloaded(){
   __mpLastManualPlasticoReqAt=now;
   __mpLastMapReqById[mid]=now;
   mpSetMapSyncBanner('📡 Scaricamento mappa Plastico dal Master...',{tone:'info'});
-  mpBroadcastToRoom({type:'mapRequest',mapIds:[mid],force:true});
+  mpBroadcastToRoom({type:'mapRequest',mapIds:[mid],force:false});
   mpScheduleClientMapRetry([mid]);
 }
 function mpFinalizeMapChunks(mapId,b){
@@ -13869,7 +14083,8 @@ function mpStartMapWatchdog(){
         if(idle>=1200)mpFinalizeMapChunks(mapId,b);
         return;
       }
-      if(idle>=3200){
+      const waitLimit=b.nackWaitMs||(b.nackWaitMs=3200+Math.floor(Math.random()*1400));
+      if(idle>=waitLimit){
         if((b.nackTries||0)<3){
           const miss=[];
           for(let i=0;i<(b.total||1);i++){if(typeof b.parts[i]!=='string')miss.push(i);}
@@ -13981,6 +14196,21 @@ function mpApplyReceivedMap(mapId,name,url,isDungeonFromHost,opts){
       dungeonLoadFromMap(mapId);
       if(hostCompleted){
         dungeonState.revealedPoints=[{x:.5,y:.5,r:2}];
+      }else if(!mpIsHost()&&typeof mpShared!=='undefined'&&mpShared.dungeon){
+        if(Array.isArray(mpShared.dungeon.revealedPoints)){
+          dungeonState.revealedPoints=mpShared.dungeon.revealedPoints.slice(-450).map(p=>mpNormalizeFogPoint(p.x,p.y,p.r));
+        }
+        if(Array.isArray(mpShared.dungeon.encounters)){
+          const pending=(dungeonState.encounters||[]).filter(e=>e&&e._local);
+          const srv=mpShared.dungeon.encounters.map(se=>{const c=Object.assign({},se);delete c._local;return c;});
+          const sids=new Set(srv.map(e=>String(e.id)));
+          pending.forEach(p=>{if(!sids.has(String(p.id)))srv.push(p);});
+          dungeonState.encounters=srv;
+        }
+        if(typeof mpShared.dungeon.notes==='string'&&Date.now()>=mpClientNotesLockUntil){
+          dungeonState.notes=mpShared.dungeon.notes;
+        }
+        saveDungeonState(true);
       }
 
       const dimg=document.getElementById('dungeonMapImg');
@@ -14027,7 +14257,7 @@ function mpRequestMapNow(){if(!mpIsConnected()){alert('Non sei in una stanza.');
 function mpShowRemoteMapPanel(){const p=document.getElementById('mpRemoteMapPanel');if(p)p.classList.toggle('hidden');}
 function mpSendRemoteMapUrl(){if(!mpIsHost()||!mpAuthOk){alert('Solo il Master può inviare la mappa.');return;}const rawU=(document.getElementById('mpRemoteMapUrl')&&document.getElementById('mpRemoteMapUrl').value||'').trim();const u=sanitizeImgUrl(rawU);if(!u||!/^https?:\/\//i.test(u)){alert('Inserisci un URL http:// o https:// valido.');return;}if(location.protocol==='https:'&&/^http:\/\//i.test(u)){alert('⚠️ Su siti HTTPS usa preferibilmente un URL https:// altrimenti il browser può bloccare l\'immagine.');}const obj={id:'remote_'+uid(),name:'Mappa Remota',url:u,isDungeon:false,isRemote:true};mpShared.travelMap=obj;mpShared.map=obj;mpHostBroadcast();mpBroadcastToRoom({type:'mapRemoteUrl',id:obj.id,name:obj.name,url:u,isDungeon:false});mpApplyReceivedMap(obj.id,obj.name,u,false,{force:true});mpSetStatus('✅ URL mappa inviato');}
 function mpPushMyCharacter(){const snap=mpBuildPlayerSnapshot();mpPlayers[mpMyId]=Object.assign({},mpPlayers[mpMyId]||{},snap,{isHost:mpIsHost()});if(mpIsHost())mpHostBroadcast();else mpBroadcastToRoom({type:'playerUpdate',player:mpPlayers[mpMyId]});triggerProphecyFlash('📤 SCHEDA INVIATA','fa-upload',2000);mpUpdateRoomUI();renderMapTokens();}
-function mpLeaveRoom(){try{mpBroadcastToRoom({type:'leave',id:mpMyId});}catch(e){}stopHeartbeat();if(__mpAuthFallbackTimer){clearTimeout(__mpAuthFallbackTimer);__mpAuthFallbackTimer=null;}if(__mpClientReqTimer){clearTimeout(__mpClientReqTimer);__mpClientReqTimer=null;}if(mpBroadcastTimer){clearInterval(mpBroadcastTimer);mpBroadcastTimer=null;}__lastClientTravelPhase=null;__lastAnimatedPhaseKey=null;try{if(mpWs){mpWs.onclose=null;mpWs.onerror=null;mpWs.onmessage=null;mpWs.close();}}catch(e){}mpWs=null;mpRole=null;mpIsCreator=false;mpHostId=null;__mpLastBroadcastJourneysHash=null;mpRoomCode=null;mpMyId=null;mpMySid=null;mpAuthOk=false;__mpConnecting=false;mpPlayers={};mpShared={map:null,travelMap:null,dungeonMap:null,travel:null,weather:'sereno',darknessActive:false};mpClearMapRuntimeState();mpSendQueue=[];const wasHost=mpIsHost();mpClearSession();mpUpdateRoomUI();mpSetStatus('Disconnesso');if(wasHost)setTimeout(()=>{triggerProphecyFlash('💾 CONSIGLIO: ESPORTA I DATI DELLA SESSIONE','fa-floppy-disk',4000);},600);renderMapTokens();updateMapDropdownOptions();renderMapsGallery();renderDungeonMapGallery();updateSubtabCounts();restoreActiveAndDungeonMaps();rebuild3DRoute();}
+function mpLeaveRoom(){try{mpBroadcastToRoom({type:'leave',id:mpMyId});}catch(e){}stopHeartbeat();if(mpHostBroadcastDebounce){clearTimeout(mpHostBroadcastDebounce);mpHostBroadcastDebounce=null;}__mpHostBroadcastDueAt=0;__mpPendingForceJourneys=false;if(__mpAuthFallbackTimer){clearTimeout(__mpAuthFallbackTimer);__mpAuthFallbackTimer=null;}if(__mpClientReqTimer){clearTimeout(__mpClientReqTimer);__mpClientReqTimer=null;}if(mpBroadcastTimer){clearInterval(mpBroadcastTimer);mpBroadcastTimer=null;}__lastClientTravelPhase=null;__lastAnimatedPhaseKey=null;try{if(mpWs){mpWs.onclose=null;mpWs.onerror=null;mpWs.onmessage=null;mpWs.close();}}catch(e){}mpWs=null;mpRole=null;mpIsCreator=false;mpHostId=null;__mpLastBroadcastJourneysHash=null;mpRoomCode=null;mpMyId=null;mpMySid=null;mpAuthOk=false;__mpConnecting=false;mpPlayers={};mpShared={map:null,travelMap:null,dungeonMap:null,travel:null,weather:'sereno',darknessActive:false};mpClearMapRuntimeState();mpSendQueue=[];const wasHost=mpIsHost();mpClearSession();mpUpdateRoomUI();mpSetStatus('Disconnesso');if(wasHost)setTimeout(()=>{triggerProphecyFlash('💾 CONSIGLIO: ESPORTA I DATI DELLA SESSIONE','fa-floppy-disk',4000);},600);renderMapTokens();updateMapDropdownOptions();renderMapsGallery();renderDungeonMapGallery();updateSubtabCounts();restoreActiveAndDungeonMaps();rebuild3DRoute();}
 let __renderMapTokensScheduled=false;
 function renderMapTokens(){
   if(__renderMapTokensScheduled)return;
@@ -14227,6 +14457,7 @@ setInterval(()=>{
 },60000);
     const h=document.getElementById('roomHostNameInput');if(h&&state.name)h.value=state.name;
   mpUpdateRoomUI();updateSubtabCounts();updateDungeonUI();renderDungeonMapGallery();initDungeonPanZoom();initSharedMapPanZoom();
+  try{mpWakeDedicatedRelay(true);}catch(e){}
   setTimeout(()=>{try{mpTryAutoReconnect();}catch(e){console.warn(e);}},600);
 
   window.addEventListener('resize',()=>{
